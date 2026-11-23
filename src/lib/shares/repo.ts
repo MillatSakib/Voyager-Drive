@@ -1,0 +1,225 @@
+import crypto from "crypto";
+import { ObjectId } from "mongodb";
+import { cookies } from "next/headers";
+import { collections, ShareDoc, ShareSessionDoc, OtpDoc, NodeDoc } from "../db";
+import { hashToken } from "../crypto/kek";
+import { hashPassword, verifyPassword } from "../auth/password";
+import { enqueueEmail } from "../mail/outbox";
+import { env } from "../env";
+import { logAudit } from "../audit";
+import { NotFoundError, BadRequestError, UnauthorizedError, TooManyRequestsError } from "../http";
+import { checkRateLimit } from "../auth/ratelimit";
+
+export const SHARE_SESSION_COOKIE = "share_sid";
+
+export interface CreateShareParams {
+  nodeId: ObjectId;
+  ownerId: ObjectId;
+  kind: "public" | "email";
+  email?: string;
+  role?: "viewer" | "editor";
+  allowDownload?: boolean;
+  password?: string;
+  requireOtp?: boolean;
+  expiresAt?: Date | null;
+  maxViews?: number | null;
+  maxDownloads?: number | null;
+  inviterName?: string;
+  nodeName?: string;
+  message?: string;
+}
+
+export async function createShare(params: CreateShareParams): Promise<{ share: ShareDoc; plainToken: string; shareUrl: string }> {
+  const plainToken = crypto.randomBytes(32).toString("base64url");
+  const tokenHash = hashToken(plainToken);
+
+  let passwordHash: string | undefined = undefined;
+  if (params.password) {
+    passwordHash = await hashPassword(params.password);
+  }
+
+  const shareDoc: ShareDoc = {
+    _id: new ObjectId(),
+    nodeId: params.nodeId,
+    ownerId: params.ownerId,
+    kind: params.kind,
+    tokenHash,
+    email: params.email ? params.email.toLowerCase() : undefined,
+    role: params.role || "viewer",
+    allowDownload: params.allowDownload !== undefined ? params.allowDownload : true,
+    passwordHash,
+    requireOtp: params.kind === "email" ? true : Boolean(params.requireOtp),
+    expiresAt: params.expiresAt || null,
+    maxViews: params.maxViews || null,
+    maxDownloads: params.maxDownloads || null,
+    viewCount: 0,
+    downloadCount: 0,
+    revokedAt: null,
+    createdAt: new Date(),
+  };
+
+  const sharesCol = await collections.shares();
+  await sharesCol.insertOne(shareDoc);
+
+  const shareUrl = `${env.APP_URL}/s/${plainToken}`;
+
+  // If email share, queue invitation email
+  if (params.kind === "email" && params.email) {
+    await enqueueEmail(params.email, "share_invite", {
+      inviterName: params.inviterName || "A user",
+      nodeName: params.nodeName || "a file",
+      shareUrl,
+      message: params.message,
+    });
+  }
+
+  return { share: shareDoc, plainToken, shareUrl };
+}
+
+export async function getValidShareByToken(plainToken: string): Promise<{ share: ShareDoc; node: NodeDoc }> {
+  const tokenHash = hashToken(plainToken);
+  const sharesCol = await collections.shares();
+  const share = await sharesCol.findOne({ tokenHash });
+
+  if (!share || share.revokedAt) {
+    throw new NotFoundError("Share link not found or revoked");
+  }
+
+  const now = new Date();
+  if (share.expiresAt && new Date(share.expiresAt) < now) {
+    throw new NotFoundError("Share link has expired");
+  }
+
+  if (share.maxViews && share.viewCount >= share.maxViews) {
+    throw new NotFoundError("Share link view limit exceeded");
+  }
+
+  if (share.maxDownloads && share.downloadCount >= share.maxDownloads) {
+    throw new NotFoundError("Share link download limit exceeded");
+  }
+
+  const nodesCol = await collections.nodes();
+  const node = await nodesCol.findOne({ _id: share.nodeId, status: "ready" });
+  if (!node) {
+    throw new NotFoundError("Shared item not found or deleted");
+  }
+
+  return { share, node };
+}
+
+export async function requestShareOtp(share: ShareDoc, inputEmail: string, ip: string): Promise<void> {
+  const rateKey = `share_otp_req:${share._id.toString()}:${ip}`;
+  const rate = await checkRateLimit(rateKey, 3, 600); // 3 per 10 min
+  if (!rate.allowed) {
+    throw new TooManyRequestsError("Too many OTP requests. Please wait.");
+  }
+
+  // MUST: only send OTP if inputEmail matches share.email
+  const cleanInput = inputEmail.trim().toLowerCase();
+  const targetEmail = share.email?.toLowerCase();
+
+  if (targetEmail && cleanInput === targetEmail) {
+    // Generate 6-digit random code
+    const code = Math.floor(100000 + Math.random() * 900000).toString();
+    const codeHash = hashToken(code);
+
+    const otpsCol = await collections.otps();
+    // Delete existing OTPs for this share
+    await otpsCol.deleteMany({ shareId: share._id, email: targetEmail });
+
+    const otpDoc: OtpDoc = {
+      _id: new ObjectId(),
+      purpose: "share_access",
+      shareId: share._id,
+      email: targetEmail,
+      codeHash,
+      attempts: 0,
+      expiresAt: new Date(Date.now() + 10 * 60 * 1000), // 10 min TTL
+    };
+    await otpsCol.insertOne(otpDoc);
+
+    await enqueueEmail(targetEmail, "otp", { code, purpose: "accessing a shared item" });
+  }
+}
+
+export async function verifyShareOtp(
+  share: ShareDoc,
+  inputEmail: string,
+  code: string,
+  ip: string
+): Promise<string> {
+  const rateKey = `share_otp_verify:${share._id.toString()}:${ip}`;
+  const rate = await checkRateLimit(rateKey, 5, 600); // 5 attempts per 10 min
+  if (!rate.allowed) {
+    throw new TooManyRequestsError("Too many invalid verification attempts.");
+  }
+
+  const cleanInput = inputEmail.trim().toLowerCase();
+  const cleanCode = code.trim();
+  const inputHash = hashToken(cleanCode);
+
+  const otpsCol = await collections.otps();
+  const otpDoc = await otpsCol.findOne({
+    shareId: share._id,
+    email: cleanInput,
+    expiresAt: { $gt: new Date() },
+  });
+
+  if (!otpDoc || otpDoc.attempts >= 5) {
+    throw new UnauthorizedError("Verification code is invalid or has expired");
+  }
+
+  if (otpDoc.codeHash !== inputHash) {
+    await otpsCol.updateOne({ _id: otpDoc._id }, { $inc: { attempts: 1 } });
+    throw new UnauthorizedError("Verification code is invalid");
+  }
+
+  // Consume OTP
+  await otpsCol.deleteOne({ _id: otpDoc._id });
+
+  // Create shareSession
+  return await createShareSession(share._id, cleanInput);
+}
+
+export async function createShareSession(shareId: ObjectId, email?: string): Promise<string> {
+  const sessionToken = crypto.randomBytes(32).toString("base64url");
+  const hashedId = hashToken(sessionToken);
+  const expiresAt = new Date(Date.now() + 2 * 3600 * 1000); // 2 hours
+
+  const shareSessionsCol = await collections.shareSessions();
+  const session: ShareSessionDoc = {
+    _id: hashedId,
+    shareId,
+    email,
+    createdAt: new Date(),
+    expiresAt,
+  };
+  await shareSessionsCol.insertOne(session);
+
+  const cookieStore = await cookies();
+  cookieStore.set(SHARE_SESSION_COOKIE, sessionToken, {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === "production",
+    sameSite: "lax",
+    path: "/",
+    maxAge: 2 * 3600,
+  });
+
+  return sessionToken;
+}
+
+export async function validateShareSession(shareId: ObjectId): Promise<ShareSessionDoc | null> {
+  const cookieStore = await cookies();
+  const token = cookieStore.get(SHARE_SESSION_COOKIE)?.value;
+  if (!token) return null;
+
+  const hashedId = hashToken(token);
+  const shareSessionsCol = await collections.shareSessions();
+  const session = await shareSessionsCol.findOne({ _id: hashedId, shareId });
+
+  if (!session || new Date() > session.expiresAt) {
+    return null;
+  }
+
+  return session;
+}
