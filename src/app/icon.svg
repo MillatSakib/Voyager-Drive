@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <rect width="64" height="64" rx="16" fill="#09090b"/>
+  <rect x="1" y="1" width="62" height="62" rx="15" stroke="#ef4444" stroke-opacity="0.3" stroke-width="1.5"/>
+  <path d="M24 45h20c5.523 0 10-4.477 10-10 0-5.26-4.062-9.573-9.223-9.959C43.574 17.899 37.35 12 30 12c-8.284 0-15 6.716-15 15 0 .683.046 1.356.134 2.015C12.56 30.495 11 33.177 11 36.25 11 41.082 14.918 45 19.75 45H24z" fill="url(#cloudGrad)"/>
+  <defs>
+    <linearGradient id="cloudGrad" x1="10" y1="12" x2="54" y2="45" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#f87171"/>
+      <stop offset="0.5" stop-color="#ef4444"/>
+      <stop offset="1" stop-color="#dc2626"/>
+    </linearGradient>
+  </defs>
+</svg>

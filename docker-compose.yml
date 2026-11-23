@@ -1,0 +1,22 @@
+services:
+  mongodb:
+    image: mongo:6-jammy
+    container_name: customdrive-mongo
+    restart: unless-stopped
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo_data:/data/db
+
+  mailpit:
+    image: axllent/mailpit:latest
+    container_name: customdrive-mailpit
+    restart: unless-stopped
+    ports:
+      - "1025:1025" # SMTP port
+      - "8025:8025" # Web UI
+    environment:
+      MP_MAX_MESSAGES: 500
+
+volumes:
+  mongo_data:
