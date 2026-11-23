@@ -1,0 +1,144 @@
+import { collections, NodeDoc, ChunkDoc } from "../db";
+import { unwrapDek } from "../crypto/dek";
+import { decryptChunk } from "../crypto/chunkcrypt";
+import { getChunkStore } from "../storage";
+import { chunkCache } from "./cache";
+import { NotFoundError } from "../http";
+
+export interface StreamChunkEngineOptions {
+  node: NodeDoc;
+  start: number;
+  end: number; // inclusive
+  signal?: AbortSignal;
+}
+
+export async function createContentStream(options: StreamChunkEngineOptions): Promise<ReadableStream<Uint8Array>> {
+  const { node, start, end, signal } = options;
+
+  if (!node.crypto) {
+    throw new Error("Node is not encrypted or missing crypto metadata");
+  }
+
+  const chunkSize = node.crypto.chunkSize;
+  const startChunkIdx = Math.floor(start / chunkSize);
+  const endChunkIdx = Math.floor(end / chunkSize);
+
+  const chunksCol = await collections.chunks();
+  const chunkDocs = await chunksCol
+    .find({
+      fileId: node._id,
+      kind: "data",
+      index: { $gte: startChunkIdx, $lte: endChunkIdx },
+    })
+    .sort({ index: 1 })
+    .toArray();
+
+  const chunkMap = new Map<number, ChunkDoc>();
+  for (const c of chunkDocs) {
+    chunkMap.set(c.index, c);
+  }
+
+  // Unwrap DEK once
+  const dek = unwrapDek(
+    {
+      iv: node.crypto.wrappedDek.iv,
+      ct: node.crypto.wrappedDek.ct,
+      tag: node.crypto.wrappedDek.tag,
+      kekVersion: node.crypto.kekVersion,
+    },
+    node._id.toString()
+  );
+
+  const store = getChunkStore();
+  const bucketsCol = await collections.buckets();
+
+  // Helper to fetch and decrypt a single chunk
+  const getDecryptedChunk = async (chunkIndex: number): Promise<Buffer> => {
+    const cacheKey = `${node._id.toString()}:${chunkIndex}`;
+    const cached = chunkCache.get(cacheKey);
+    if (cached) return cached;
+
+    const chunkDoc = chunkMap.get(chunkIndex);
+    if (!chunkDoc) {
+      throw new NotFoundError(`Missing chunk index ${chunkIndex}`);
+    }
+
+    // Try primary copy, fallback to replica if corrupt or offline
+    let storedBuffer: Buffer | null = null;
+    let lastErr: any = null;
+
+    for (const copy of chunkDoc.copies) {
+      if (copy.state === "corrupt" || copy.state === "missing") continue;
+      const bucket = await bucketsCol.findOne({ _id: copy.bucketId });
+      if (!bucket || bucket.status === "offline") continue;
+
+      try {
+        storedBuffer = await store.get(
+          {
+            _id: bucket._id.toString(),
+            cloudAccountId: bucket.cloudAccountId,
+            bucketName: bucket.bucketName,
+            endpoint: bucket.endpoint,
+            credsEnc: bucket.credsEnc,
+          },
+          copy.objectKey,
+          signal
+        );
+        break;
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+
+    if (!storedBuffer) {
+      throw lastErr || new NotFoundError(`Unable to retrieve chunk ${chunkIndex} from available copies`);
+    }
+
+    // Decrypt and authenticate GCM tag
+    const plainChunk = decryptChunk(
+      dek,
+      node._id.toString(),
+      chunkIndex,
+      node.chunkCount,
+      storedBuffer
+    );
+
+    chunkCache.set(cacheKey, plainChunk);
+    return plainChunk;
+  };
+
+  let currentChunkIdx = startChunkIdx;
+
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      if (signal?.aborted || currentChunkIdx > endChunkIdx) {
+        controller.close();
+        return;
+      }
+
+      try {
+        const plainChunk = await getDecryptedChunk(currentChunkIdx);
+
+        // Byte offsets within this chunk
+        const chunkStartByte = currentChunkIdx * chunkSize;
+        const sliceStart = Math.max(0, start - chunkStartByte);
+        const sliceEnd = Math.min(plainChunk.length, end - chunkStartByte + 1);
+
+        if (sliceStart < sliceEnd) {
+          const slice = plainChunk.subarray(sliceStart, sliceEnd);
+          controller.enqueue(new Uint8Array(slice));
+        }
+
+        currentChunkIdx++;
+        if (currentChunkIdx > endChunkIdx) {
+          controller.close();
+        }
+      } catch (err) {
+        controller.error(err);
+      }
+    },
+    cancel() {
+      // Aborted stream
+    },
+  });
+}
