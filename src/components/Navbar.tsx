@@ -68,7 +68,7 @@ export const Navbar: React.FC<NavbarProps> = ({
 
         <div>
           <h1 className="text-sm sm:text-base font-bold tracking-tight text-slate-900 dark:text-white flex items-center gap-1.5 select-none">
-            <span className="transition-colors duration-200">Seyam</span>
+            <span className="transition-colors duration-200">Custom</span>
             <span className="bg-gradient-to-r from-red-500 via-rose-500 to-red-600 bg-clip-text text-transparent font-extrabold animate-pulse">
               Drive
             </span>

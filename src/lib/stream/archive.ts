@@ -1,10 +1,10 @@
-import archiver from "archiver";
+import { ZipArchive } from "archiver";
 import { PassThrough, Readable } from "stream";
 import { collections, NodeDoc } from "../db";
 import { createContentStream } from "./engine";
 
 export async function createZipStream(rootNode: NodeDoc): Promise<Readable> {
-  const archive = archiver("zip", { zlib: { level: 6 } });
+  const archive = new (ZipArchive as any)({ zlib: { level: 6 } });
   const passThrough = new PassThrough();
   archive.pipe(passThrough);
 

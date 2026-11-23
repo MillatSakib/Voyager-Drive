@@ -18,7 +18,7 @@ export function deriveKey(
   length: number = 32
 ): Buffer {
   const saltBuf = Buffer.isBuffer(salt) ? salt : Buffer.from(salt);
-  return crypto.hkdfSync("sha256", ikm, saltBuf, Buffer.from(info), length);
+  return Buffer.from(crypto.hkdfSync("sha256", ikm, saltBuf, Buffer.from(info), length));
 }
 
 export function hashToken(token: string): string {

@@ -13,6 +13,8 @@ import {
   X,
   Layers,
   FolderPlus,
+  Trash2,
+  Cpu,
 } from "lucide-react";
 import { StorageStats } from "@/lib/types";
 
@@ -55,6 +57,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
     { id: "archive", label: "Zip Archives", icon: Archive, count: fileCounts["archive"] || 0 },
     { id: "code", label: "Source Code & Config", icon: Code2, count: fileCounts["code"] || 0 },
     { id: "starred", label: "Starred Files", icon: Star, count: fileCounts["starred"] || 0 },
+    { id: "trash", label: "Trash", icon: Trash2, count: fileCounts["trash"] || 0 },
+    { id: "sector-map", label: "Sector Map", icon: Cpu, count: 0 },
   ];
 
   const content = (

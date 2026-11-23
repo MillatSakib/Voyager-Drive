@@ -1,63 +1,73 @@
-# ☁️ Drive
+# Custom Drive
 
-A modern, high-performance personal cloud storage web app powered by **Next.js (Turbopack)**, **Cloudflare R2 (S3-compatible object storage)**, and **Tailwind CSS**.
+A secure, multi-user, Google-Drive-style cloud platform where every file is split into fixed-size chunks, envelope-encrypted with AES-256-GCM, and scattered across multiple Cloudflare R2 buckets (across multiple Cloudflare accounts) like sectors on a physical hard disk.
 
----
+## Architecture Highlights
 
-## ✨ Features
+- **Multi-Account Storage Scattering**: Files are split into 10 MiB chunks and allocated across unlimited Cloudflare R2 buckets/accounts using a scatter allocator.
+- **Envelope Encryption**: Each file has a random 256-bit DEK wrapped by a master KEK (`MASTER_KEY_V1`). Each chunk is encrypted with AES-256-GCM and bound to its file position via Additional Authenticated Data (AAD).
+- **Sector Map Visualizer**: Interactive live disk-defragmenter-style map showing physical chunk slot allocations across all buckets with real-time SSE updates.
+- **Integrity Scan & Self-Healing**: Detects damaged/corrupt chunks via SHA-256 and GCM tag verification, automatically restoring from replicas.
+- **Strict Security & Privacy**:
+  - No public or presigned R2 URLs. All content is streamed through the server with Range request support.
+  - Zero bucket deletion capability in API, UI, or repository.
+  - Safe file serving: SVG and HTML are quarantined to attachment-only downloads to prevent cross-site scripting (XSS).
+  - Rate limiting, CSRF protection, and Argon2id password hashing with mandatory TOTP 2FA for administrators.
+- **Rich Media Preview**: Inline image viewer with zoom/rotate, video player with seeking, audio player, PDF viewer, and safe text/code viewers.
 
-- ⚡ **Direct Cloudflare R2 Integration** — Ultra-fast uploads and downloads via secure presigned S3 URLs.
-- ⏱️ **Automatic 10-Minute Session Auto-Logout** — Enforces automatic session expiration across all devices with real-time countdown timer badge in Navbar.
-- 📱 **Fully Responsive UI** — Seamless experience on Mobile, Tablet, and Desktop with smooth drawer transitions and native-feeling interactions.
-- 🎨 **Pure OLED Dark Mode** — Deep black (`#000000`) theme with glowing laser animations and customizable visual effects.
-- 📁 **Folder Management & Drag-and-Drop** — Instant folder creation, subfolder navigation, and real-time upload progress tracking.
-- 🗑️ **Custom Safe Deletion Modal** — High-contrast OLED confirmation modal with item size & child count preview (no browser-native confirm dialogs).
-- 🔒 **Password-Protected Access** — Cryptographically signed HMAC-SHA256 session tokens.
+## Honest Limits Note
 
----
+No system is 100% secure — Custom Drive is designed with defense-in-depth:
+- "Disable download" for share viewers is a deterrent only (anyone who can view on screen can screenshot or screen-record).
+- The server decrypts files to stream them, so anyone who compromises **both** the application server environment and the database sees plaintext. Cloudflare, or anyone holding only bucket credentials, sees only opaque encrypted fragments.
 
-## 🚀 Getting Started
+## Quick Start (Local Development)
 
-### 1. Clone the repository
-```bash
-git clone https://github.com/jiseyam/drive.git
-cd drive
-```
+### 1. Prerequisites
+- Node.js 20.9+ (Node 22 LTS recommended)
+- Docker & Docker Compose (for MongoDB and Mailpit)
 
-### 2. Install dependencies
-```bash
-npm install
-```
-
-### 3. Configure Environment Variables
-Copy `.env.example` to `.env.local`:
+### 2. Environment Setup
+Copy the environment template:
 ```bash
 cp .env.example .env.local
 ```
-
-Fill in your Cloudflare R2 credentials in `.env.local`:
-```env
-R2_ACCOUNT_ID=your_cloudflare_account_id
-R2_ACCESS_KEY_ID=your_r2_access_key_id
-R2_SECRET_ACCESS_KEY=your_r2_secret_access_key
-R2_BUCKET_NAME=your_bucket_name
-
-# Password protection for personal drive
-APP_ACCESS_PASSWORD=your_secure_password
+Generate a secure 32-byte master key and setup token:
+```bash
+openssl rand -base64 32 # Set as MASTER_KEY_V1
+openssl rand -hex 16    # Set as SETUP_TOKEN
 ```
 
-### 4. Run Development Server
+### 3. Start Supporting Services
 ```bash
+docker compose up -d
+```
+This starts MongoDB on `localhost:27017` and Mailpit on `localhost:8025` (SMTP on `localhost:1025`).
+
+### 4. Install Dependencies & Run
+```bash
+npm install
 npm run dev
 ```
+Open [http://localhost:3000](http://localhost:3000) in your browser.
 
-Open [http://localhost:3000](http://localhost:3000) or your custom domain (e.g., `https://drive.seyam.app`).
+### 5. First-Time Setup
+Visit `http://localhost:3000/setup` to create the initial owner account using your `SETUP_TOKEN`.
 
----
+## Running Tests
 
-## 🛠️ Tech Stack
+Run unit and security integration tests:
+```bash
+npm test
+```
 
-- **Framework:** Next.js 16 (App Router & Turbopack)
-- **Styling:** Tailwind CSS & Lucide Icons
-- **Storage:** Cloudflare R2 via `@aws-sdk/client-s3` & `@aws-sdk/s3-request-presigner`
-- **Security:** HMAC-SHA256 Time-Bound Tokens & HTTP-only Cookies
+## Production Deployment (Docker)
+
+Build and run using Docker:
+```bash
+docker build -t custom-drive .
+docker run -p 3000:3000 --env-file .env.production custom-drive
+```
+
+For operational backup and disaster recovery runbooks, refer to [`docs/RUNBOOK.md`](docs/RUNBOOK.md).
+For the complete security checklist, see [`docs/SECURITY.md`](docs/SECURITY.md).

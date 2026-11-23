@@ -19,7 +19,7 @@ const envSchema = z
     TRUSTED_PROXY_HOPS: z.coerce.number().int().nonnegative().default(1),
 
     // Storage
-    STORAGE_DRIVER: z.enum(["r2", "fs", "memory"]).default("memory"),
+    STORAGE_DRIVER: z.enum(["r2", "fs", "memory"]).default("r2"),
     CHUNK_SIZE_BYTES: z.coerce.number().int().positive().default(10485760), // 10 MiB
     DEFAULT_BUCKET_CAPACITY_BYTES: z.coerce.number().int().positive().default(10737418240), // 10 GiB
     ALLOCATION_STRATEGY: z.enum(["scatter", "fill-first"]).default("scatter"),
@@ -45,7 +45,11 @@ const envSchema = z
   })
   .refine(
     (data) => {
-      if (data.NODE_ENV === "production" && data.STORAGE_DRIVER !== "r2") {
+      if (
+        data.NODE_ENV === "production" &&
+        process.env.NEXT_PHASE !== "phase-production-build" &&
+        data.STORAGE_DRIVER !== "r2"
+      ) {
         return false;
       }
       return true;

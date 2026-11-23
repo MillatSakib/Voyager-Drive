@@ -280,7 +280,7 @@ export const SectorMap: React.FC = () => {
                 <div>
                   <h4 className="text-sm font-semibold text-white">{bucket.label}</h4>
                   <p className="text-[11px] text-zinc-400 font-mono mt-0.5">
-                    {bucket.cloudAccountAlias} • {bucket.bucketName}
+                    {bucket.cloudAccountAlias} • {bucket.label}
                   </p>
                 </div>
                 <span
