@@ -1,6 +1,7 @@
 import { NextRequest } from "next/server";
 import { z } from "zod";
 import crypto from "crypto";
+import { ObjectId } from "mongodb";
 import { collections } from "@/lib/db";
 import { verifyPassword, verifyDummyPassword } from "@/lib/auth/password";
 import {
@@ -17,6 +18,8 @@ import {
 import { logAudit } from "@/lib/audit";
 import { okResponse, errorResponse, UnauthorizedError, TooManyRequestsError } from "@/lib/http";
 import { encryptVault } from "@/lib/crypto/vault";
+import { hashToken } from "@/lib/crypto/kek";
+import { enqueueEmail } from "@/lib/mail/outbox";
 
 const loginSchema = z.object({
   email: z.string().email().toLowerCase(),
@@ -28,8 +31,9 @@ export async function POST(req: NextRequest) {
     const ip = extractClientIp(req);
     const ua = req.headers.get("user-agent");
 
-    // IP rate limit check (10 requests per 10 minutes)
-    const rateCheck = await checkRateLimit(`login_ip:${ip}`, 10, 600);
+    // IP rate limit check (relaxed in development for seamless local testing)
+    const maxIpAttempts = process.env.NODE_ENV === "development" ? 100 : 10;
+    const rateCheck = await checkRateLimit(`login_ip:${ip}`, maxIpAttempts, 600);
     if (!rateCheck.allowed) {
       throw new TooManyRequestsError("Too many login attempts. Please try again later.");
     }
@@ -70,21 +74,45 @@ export async function POST(req: NextRequest) {
     // Reset failed logins on success
     await resetFailedLogins(user._id);
 
-    // Check if 2FA is required (Mandatory for owner/admin, or if user enrolled TOTP)
-    const isMfaRequired = Boolean(user.role === "owner" || user.role === "admin" || user.totp);
+    // Check if 2FA is required (if user has 2FA / TOTP enabled)
+    const isMfaRequired = Boolean(user.totp);
 
     if (isMfaRequired) {
+      // Generate cryptographically random 6-digit Email OTP
+      const emailOtp = crypto.randomInt(100000, 1000000).toString();
+      const codeHash = hashToken(emailOtp);
+
+      const otpsCol = await collections.otps();
+      await otpsCol.deleteMany({ userId: user._id, purpose: "login_mfa" });
+      await otpsCol.insertOne({
+        _id: new ObjectId(),
+        purpose: "login_mfa",
+        userId: user._id,
+        email: user.email,
+        codeHash,
+        attempts: 0,
+        expiresAt: new Date(Date.now() + 10 * 60 * 1000), // 10 min TTL
+        createdAt: new Date(),
+      });
+
+      // Send code to user's email asynchronously
+      await enqueueEmail(user.email, "otp", {
+        code: emailOtp,
+        purpose: "logging in to your VoyagerDrive account",
+      });
+
       // Create a short-lived 5-minute encrypted challenge token
       const challengePayload = JSON.stringify({
         userId: user._id.toString(),
         exp: Date.now() + 5 * 60 * 1000,
       });
-      const enc = encryptVault(challengePayload, "mfa_challenge", user._id.toString());
-      const challengeToken = Buffer.from(JSON.stringify(enc)).toString("base64url");
+      const enc = encryptVault(challengePayload, "mfa_challenge");
+      const challengeToken = Buffer.from(JSON.stringify({ ...enc, aad: "" })).toString("base64url");
 
       return okResponse({
         mfaRequired: true,
         challengeToken,
+        email: user.email,
       });
     }
 

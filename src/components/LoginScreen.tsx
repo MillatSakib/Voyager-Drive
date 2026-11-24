@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import {
   Lock,
   Eye,
@@ -10,7 +10,10 @@ import {
   Loader2,
   KeyRound,
   Mail,
-  Sparkles,
+  RefreshCw,
+  CheckCircle2,
+  Sun,
+  Moon,
 } from "lucide-react";
 import { AnimatedBackground } from "@/components/AnimatedBackground";
 
@@ -30,6 +33,47 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
   const [mfaRequired, setMfaRequired] = useState(false);
   const [challengeToken, setChallengeToken] = useState("");
   const [totpCode, setTotpCode] = useState("");
+  const [userEmail, setUserEmail] = useState("");
+  const [resending, setResending] = useState(false);
+  const [resendCooldown, setResendCooldown] = useState(0);
+  const [resendSuccess, setResendSuccess] = useState<string | null>(null);
+
+  // Theme state
+  const [isDark, setIsDark] = useState(true);
+
+  useEffect(() => {
+    setIsDark(document.documentElement.classList.contains("dark"));
+    const observer = new MutationObserver(() => {
+      setIsDark(document.documentElement.classList.contains("dark"));
+    });
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["class"],
+    });
+    return () => observer.disconnect();
+  }, []);
+
+  const handleToggleTheme = () => {
+    const nextDark = !document.documentElement.classList.contains("dark");
+    if (nextDark) {
+      document.documentElement.classList.add("dark");
+      localStorage.setItem("custom_drive_theme", "dark");
+      localStorage.setItem("seyam_drive_theme", "dark");
+    } else {
+      document.documentElement.classList.remove("dark");
+      localStorage.setItem("custom_drive_theme", "light");
+      localStorage.setItem("seyam_drive_theme", "light");
+    }
+    setIsDark(nextDark);
+  };
+
+  useEffect(() => {
+    if (resendCooldown <= 0) return;
+    const timer = setInterval(() => {
+      setResendCooldown((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [resendCooldown]);
 
   const triggerShake = () => {
     setShake(true);
@@ -59,6 +103,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
         if (data.mfaRequired) {
           setMfaRequired(true);
           setChallengeToken(data.challengeToken);
+          setUserEmail(data.email || email.trim());
+          setResendSuccess(null);
+          setResendCooldown(30);
         } else {
           onLoginSuccess();
         }
@@ -71,6 +118,34 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
       triggerShake();
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleResendOtp = async () => {
+    if (resendCooldown > 0 || resending) return;
+    setResending(true);
+    setResendSuccess(null);
+    setError(null);
+
+    try {
+      const res = await fetch("/api/auth/login/resend-otp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ challengeToken }),
+      });
+      const data = await res.json();
+      if (res.ok && data.ok) {
+        setResendSuccess("A new 6-digit code has been sent to your email!");
+        setResendCooldown(30);
+      } else {
+        setError(data.error || "Failed to resend code");
+        triggerShake();
+      }
+    } catch {
+      setError("Failed to connect to authentication server.");
+      triggerShake();
+    } finally {
+      setResending(false);
     }
   };
 
@@ -111,8 +186,31 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
   };
 
   return (
-    <div className="relative min-h-screen w-full flex items-center justify-center p-4 overflow-hidden bg-black select-none">
+    <div className="relative min-h-screen w-full flex items-center justify-center p-4 overflow-hidden bg-slate-50 dark:bg-black text-slate-900 dark:text-white select-none">
       <AnimatedBackground />
+
+      {/* Top right Theme Toggle */}
+      <div className="absolute top-4 right-4 sm:top-6 sm:right-6 z-20">
+        <button
+          onClick={handleToggleTheme}
+          aria-label={isDark ? "Switch to light mode" : "Switch to dark mode"}
+          className="p-2.5 rounded-2xl bg-white/80 dark:bg-black/80 hover:bg-white dark:hover:bg-zinc-900 border border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300 hover:text-red-500 dark:hover:text-red-400 shadow-md backdrop-blur-md transition-all duration-300 hover:scale-105 active:scale-95 cursor-pointer"
+          title={isDark ? "Switch to light mode" : "Switch to dark mode"}
+        >
+          <div className="relative w-4 h-4 flex items-center justify-center">
+            <Sun
+              className={`w-4 h-4 text-amber-400 absolute inset-0 transition-all duration-500 ease-[cubic-bezier(0.4,0,0.2,1)] ${
+                isDark ? "rotate-0 scale-100 opacity-100" : "-rotate-90 scale-50 opacity-0 pointer-events-none"
+              }`}
+            />
+            <Moon
+              className={`w-4 h-4 text-slate-700 dark:text-slate-200 absolute inset-0 transition-all duration-500 ease-[cubic-bezier(0.4,0,0.2,1)] ${
+                !isDark ? "rotate-0 scale-100 opacity-100" : "rotate-90 scale-50 opacity-0 pointer-events-none"
+              }`}
+            />
+          </div>
+        </button>
+      </div>
 
       {/* Accents */}
       <div className="absolute top-12 left-12 hidden lg:flex flex-col gap-1.5 opacity-80 pointer-events-none animate-float-slow">
@@ -131,12 +229,12 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
       </div>
 
       <div
-        className={`relative z-10 w-full max-w-md rounded-3xl bg-black/90 backdrop-blur-2xl border border-white/[0.12] p-8 sm:p-9 shadow-[0_0_60px_rgba(225,29,72,0.14)] transition-all duration-300 animate-in fade-in zoom-in-95 duration-300 ${
+        className={`relative z-10 w-full max-w-md rounded-3xl bg-white/95 dark:bg-black/90 backdrop-blur-2xl border border-slate-200 dark:border-white/[0.12] p-8 sm:p-9 shadow-[0_10px_40px_rgba(0,0,0,0.06)] dark:shadow-[0_0_60px_rgba(225,29,72,0.14)] transition-all duration-300 animate-in fade-in zoom-in-95 duration-300 ${
           shake ? "animate-shake" : ""
         }`}
       >
         {/* Glow orb */}
-        <div className="absolute -top-16 -right-16 w-32 h-32 rounded-full bg-red-600/30 blur-3xl pointer-events-none" />
+        <div className="absolute -top-16 -right-16 w-32 h-32 rounded-full bg-red-600/20 blur-3xl pointer-events-none" />
 
         {!mfaRequired ? (
           // Email + Password Screen
@@ -145,27 +243,27 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
               <div className="relative p-3.5 rounded-2xl bg-gradient-to-tr from-red-600 to-rose-600 text-white shadow-xl shadow-red-600/30">
                 <Lock className="w-6 h-6 stroke-[2.5]" />
               </div>
-              <h2 className="text-xl sm:text-2xl font-bold tracking-tight text-white mt-2">
-                Custom Drive
+              <h2 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900 dark:text-white mt-2">
+                VoyagerDrive
               </h2>
-              <p className="text-xs sm:text-sm text-zinc-400">
+              <p className="text-xs sm:text-sm text-slate-500 dark:text-zinc-400">
                 Encrypted multi-bucket storage system
               </p>
             </div>
 
             {error && (
-              <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/20 text-red-400 text-xs text-center font-medium">
+              <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/20 text-red-500 text-xs text-center font-medium">
                 {error}
               </div>
             )}
 
             <div className="space-y-4">
               <div>
-                <label className="text-xs font-semibold text-zinc-400 block mb-1.5">
+                <label className="text-xs font-semibold text-slate-600 dark:text-zinc-400 block mb-1.5">
                   Email Address
                 </label>
                 <div className="relative flex items-center">
-                  <div className="absolute left-3.5 text-zinc-500 pointer-events-none">
+                  <div className="absolute left-3.5 text-slate-400 dark:text-zinc-500 pointer-events-none">
                     <Mail className="w-4 h-4" />
                   </div>
                   <input
@@ -174,17 +272,17 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
                     placeholder="user@example.com"
-                    className="w-full pl-10 pr-4 py-2.5 bg-zinc-950 border border-white/10 rounded-xl text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-red-500 focus:ring-1 focus:ring-red-500/20"
+                    className="w-full pl-10 pr-4 py-2.5 bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-white/10 rounded-xl text-sm text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-zinc-500 focus:outline-none focus:border-red-500 focus:ring-1 focus:ring-red-500/20 shadow-inner"
                   />
                 </div>
               </div>
 
               <div>
-                <label className="text-xs font-semibold text-zinc-400 block mb-1.5">
+                <label className="text-xs font-semibold text-slate-600 dark:text-zinc-400 block mb-1.5">
                   Password
                 </label>
                 <div className="relative flex items-center">
-                  <div className="absolute left-3.5 text-zinc-500 pointer-events-none">
+                  <div className="absolute left-3.5 text-slate-400 dark:text-zinc-500 pointer-events-none">
                     <KeyRound className="w-4 h-4" />
                   </div>
                   <input
@@ -193,12 +291,12 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     placeholder="Enter your password"
-                    className="w-full pl-10 pr-10 py-2.5 bg-zinc-950 border border-white/10 rounded-xl text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-red-500 focus:ring-1 focus:ring-red-500/20"
+                    className="w-full pl-10 pr-10 py-2.5 bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-white/10 rounded-xl text-sm text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-zinc-500 focus:outline-none focus:border-red-500 focus:ring-1 focus:ring-red-500/20 shadow-inner"
                   />
                   <button
                     type="button"
                     onClick={() => setShowPassword(!showPassword)}
-                    className="absolute right-3 text-zinc-500 hover:text-zinc-300"
+                    className="absolute right-3 text-slate-400 hover:text-slate-700 dark:text-zinc-500 dark:hover:text-zinc-300 cursor-pointer"
                   >
                     {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                   </button>
@@ -228,17 +326,31 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
               <div className="p-3.5 rounded-2xl bg-gradient-to-tr from-amber-500/20 to-orange-500/10 text-amber-500 border border-amber-500/30">
                 <ShieldCheck className="w-6 h-6 stroke-[2.5]" />
               </div>
-              <h2 className="text-xl font-bold tracking-tight text-white mt-2">
+              <h2 className="text-xl font-bold tracking-tight text-slate-900 dark:text-white mt-2">
                 Two-Factor Authentication
               </h2>
-              <p className="text-xs text-zinc-400">
-                Enter the 6-digit authenticator code or recovery code
+              <p className="text-xs text-slate-500 dark:text-zinc-400">
+                We sent a 6-digit verification code to
+              </p>
+              <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-slate-100 dark:bg-zinc-900 border border-slate-200 dark:border-white/10 text-xs font-mono text-slate-800 dark:text-zinc-200">
+                <Mail className="w-3.5 h-3.5 text-red-500" />
+                <span>{userEmail || email}</span>
+              </div>
+              <p className="text-[11px] text-slate-400 dark:text-zinc-500">
+                (Google Authenticator and recovery codes also work)
               </p>
             </div>
 
             {error && (
-              <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/20 text-red-400 text-xs text-center font-medium">
+              <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/20 text-red-500 text-xs text-center font-medium">
                 {error}
+              </div>
+            )}
+
+            {resendSuccess && (
+              <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-600 dark:text-emerald-400 text-xs text-center font-medium flex items-center justify-center gap-1.5">
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
+                <span>{resendSuccess}</span>
               </div>
             )}
 
@@ -247,10 +359,33 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
                 type="text"
                 autoFocus
                 placeholder="000000"
+                maxLength={20}
                 value={totpCode}
                 onChange={(e) => setTotpCode(e.target.value)}
-                className="w-full py-3 px-4 bg-zinc-950 border border-white/10 rounded-xl text-center text-xl font-mono tracking-widest text-white focus:outline-none focus:border-red-500 focus:ring-1 focus:ring-red-500/20"
+                className="w-full py-3 px-4 bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-white/10 rounded-xl text-center text-xl font-mono tracking-widest text-slate-900 dark:text-white focus:outline-none focus:border-red-500 focus:ring-1 focus:ring-red-500/20 shadow-inner"
               />
+            </div>
+
+            <div className="flex items-center justify-between text-xs text-slate-500 dark:text-zinc-400 px-1">
+              <span>Didn&apos;t get the email?</span>
+              <button
+                type="button"
+                onClick={handleResendOtp}
+                disabled={resending || resendCooldown > 0}
+                className="text-red-600 dark:text-red-400 hover:text-red-500 dark:hover:text-red-300 font-medium disabled:opacity-50 disabled:hover:text-slate-400 dark:disabled:hover:text-zinc-500 cursor-pointer transition-colors"
+              >
+                {resending ? (
+                  <span className="inline-flex items-center gap-1">
+                    <Loader2 className="w-3 h-3 animate-spin" /> Sending...
+                  </span>
+                ) : resendCooldown > 0 ? (
+                  `Resend in ${resendCooldown}s`
+                ) : (
+                  <span className="inline-flex items-center gap-1">
+                    <RefreshCw className="w-3 h-3" /> Resend Code
+                  </span>
+                )}
+              </button>
             </div>
 
             <div className="flex gap-2">
@@ -259,15 +394,17 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
                 onClick={() => {
                   setMfaRequired(false);
                   setTotpCode("");
+                  setError(null);
+                  setResendSuccess(null);
                 }}
-                className="w-1/3 py-2.5 bg-zinc-900 hover:bg-zinc-800 text-zinc-300 rounded-xl text-xs font-semibold transition-colors"
+                className="w-1/3 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 dark:bg-zinc-900 dark:hover:bg-zinc-800 dark:text-zinc-300 border border-slate-200 dark:border-transparent rounded-xl text-xs font-semibold transition-colors cursor-pointer"
               >
                 Back
               </button>
               <button
                 type="submit"
                 disabled={loading}
-                className="flex-1 py-2.5 bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white rounded-xl text-xs font-semibold shadow-lg shadow-red-600/30 transition-all hover:scale-[1.02] active:scale-[0.98] disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
+                className="flex-1 py-2.5 bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white rounded-xl text-xs font-semibold shadow-lg shadow-red-600/30 transition-all hover:scale-[1.02] active:scale-[0.98] disabled:opacity-50 inline-flex items-center justify-center gap-1.5 cursor-pointer"
               >
                 {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : "Verify & Continue"}
               </button>

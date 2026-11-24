@@ -54,7 +54,7 @@ export function authorize(
   if (principal.type === "user") {
     const isOwner = node.ownerId.equals(principal.id);
 
-    // Node owner has full permissions
+    // Node owner has full permissions (can view, stream, download, edit, etc.)
     if (isOwner) {
       return true;
     }

@@ -58,6 +58,40 @@ const envSchema = z
       message: "STORAGE_DRIVER must be 'r2' in production",
       path: ["STORAGE_DRIVER"],
     }
+  )
+  .refine(
+    (data) => {
+      if (
+        data.NODE_ENV === "production" &&
+        process.env.NEXT_PHASE !== "phase-production-build"
+      ) {
+        if (data.MASTER_KEY_V1 === "dGVzdC1tYXN0ZXIta2V5LXZhbHVlLWZvci1kZXYtMzJieXRlcw==") {
+          return false;
+        }
+      }
+      return true;
+    },
+    {
+      message: "MASTER_KEY_V1 must not use the development default in production",
+      path: ["MASTER_KEY_V1"],
+    }
+  )
+  .refine(
+    (data) => {
+      if (
+        data.NODE_ENV === "production" &&
+        process.env.NEXT_PHASE !== "phase-production-build"
+      ) {
+        if (data.SETUP_TOKEN === "dev-setup-token-12345") {
+          return false;
+        }
+      }
+      return true;
+    },
+    {
+      message: "SETUP_TOKEN must not use the development default in production",
+      path: ["SETUP_TOKEN"],
+    }
   );
 
 export type Env = z.infer<typeof envSchema>;

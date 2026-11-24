@@ -18,9 +18,20 @@ export async function GET(req: NextRequest) {
   const writer = responseStream.writable.getWriter();
   const encoder = new TextEncoder();
 
+  const isSystemAdmin = auth.user.role === "owner" || auth.user.role === "admin";
+  const callerUserId = auth.user._id.toString();
+
   const sendEvent = async (event: ClusterEvent) => {
+    if (!isSystemAdmin) {
+      if (!event.data?.ownerId || event.data.ownerId !== callerUserId) {
+        return;
+      }
+    }
     try {
-      const data = `data: ${JSON.stringify(event)}\n\n`;
+      const payload = isSystemAdmin
+        ? event
+        : { type: event.type, data: { fileId: event.data.fileId }, ts: event.ts };
+      const data = `data: ${JSON.stringify(payload)}\n\n`;
       await writer.write(encoder.encode(data));
     } catch {}
   };

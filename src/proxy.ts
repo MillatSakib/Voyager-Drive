@@ -8,17 +8,25 @@ export function proxy(request: NextRequest) {
   // CSRF Protection for state-changing requests
   if (method !== "GET" && method !== "HEAD") {
     const origin = headers.get("origin");
+    const referer = headers.get("referer");
     const secFetchSite = headers.get("sec-fetch-site");
 
-    // Allow same-origin requests
-    if (secFetchSite === "same-origin") {
-      return NextResponse.next();
+    if (secFetchSite && secFetchSite !== "same-origin") {
+      return new NextResponse(
+        JSON.stringify({ ok: false, error: "CSRF check failed: Cross-site request blocked", code: "FORBIDDEN" }),
+        {
+          status: 403,
+          headers: { "Content-Type": "application/json" },
+        }
+      );
     }
 
-    if (origin) {
+    const expectedOrigin = new URL(env.APP_URL).origin;
+    const sourceUrl = origin || referer;
+
+    if (sourceUrl) {
       try {
-        const expectedOrigin = new URL(env.APP_URL).origin;
-        const requestOrigin = new URL(origin).origin;
+        const requestOrigin = new URL(sourceUrl).origin;
         if (expectedOrigin !== requestOrigin) {
           return new NextResponse(
             JSON.stringify({ ok: false, error: "CSRF check failed: Origin mismatch", code: "FORBIDDEN" }),

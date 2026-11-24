@@ -31,7 +31,12 @@ export async function GET(
       node
     );
 
-    if (node.category !== "image" || !node.crypto) {
+    const isImage =
+      node.category === "image" ||
+      node.mime?.startsWith("image/") ||
+      /\.(png|jpe?g|gif|webp|svg|bmp|ico|cur|tiff?|avif|apng)$/i.test(node.name);
+
+    if (!isImage || !node.crypto) {
       throw new NotFoundError("Thumbnail not available for non-image file");
     }
 
@@ -108,10 +113,15 @@ export async function GET(
     const plain0 = decryptChunk(dek, node._id.toString(), 0, node.chunkCount, cipher0);
 
     // Resize with sharp to max 320x320 WebP
-    const thumbBuffer = await sharp(plain0)
-      .resize(320, 320, { fit: "inside", withoutEnlargement: true })
-      .webp({ quality: 80 })
-      .toBuffer();
+    let thumbBuffer: Buffer;
+    try {
+      thumbBuffer = await sharp(plain0)
+        .resize(320, 320, { fit: "inside", withoutEnlargement: true })
+        .webp({ quality: 80 })
+        .toBuffer();
+    } catch {
+      throw new NotFoundError("Thumbnail generation not supported for this image format");
+    }
 
     // Encrypt and store thumbnail
     const { storedBuffer, nonce, sha256Hex } = encryptChunk(

@@ -17,6 +17,15 @@ export interface CloudFile {
   health?: string;
   protection?: string;
   parentId?: string | null;
+  sharedAt?: string;
+  sharedAtFormatted?: string;
+  sharedBy?: string;
+  sharedRole?: string;
+  allowDownload?: boolean;
+  downloadRestricted?: boolean;
+  ownDownloadRestricted?: boolean | null;
+  downloadRestrictedInherited?: boolean;
+  isSharedWithMe?: boolean;
 }
 
 export interface StorageStats {

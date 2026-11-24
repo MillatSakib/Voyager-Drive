@@ -3,6 +3,7 @@ import { collections } from "@/lib/db";
 import { validateSession } from "@/lib/auth/session";
 import { authorize } from "@/lib/authz";
 import { env } from "@/lib/env";
+import { reconcileClusterStorage } from "@/lib/storage/allocator";
 import { okResponse, errorResponse, UnauthorizedError } from "@/lib/http";
 
 export async function GET(req: NextRequest) {
@@ -10,16 +11,10 @@ export async function GET(req: NextRequest) {
     const auth = await validateSession(req);
     if (!auth) throw new UnauthorizedError("Not authenticated");
 
-    authorize(
-      { type: "user", id: auth.user._id, role: auth.user.role, email: auth.user.email },
-      "admin"
-    );
+    await reconcileClusterStorage();
 
     const bucketsCol = await collections.buckets();
-    const buckets = await bucketsCol.find({}).sort({ createdAt: 1 }).toArray();
-
-    const chunksCol = await collections.chunks();
-    const allChunks = await chunksCol.find({ kind: "data" }).toArray();
+    const isSystemAdmin = auth.user.role === "admin" || auth.user.role === "owner";
 
     const nodesCol = await collections.nodes();
     const userNodes = await nodesCol
@@ -28,14 +23,55 @@ export async function GET(req: NextRequest) {
       .toArray();
 
     const userNodeMap = new Map<string, string>();
+    const userNodeIds: any[] = [];
     for (const un of userNodes) {
       userNodeMap.set(un._id.toString(), un.name);
+      userNodeIds.push(un._id);
     }
+
+    const chunksCol = await collections.chunks();
+    const allChunks = isSystemAdmin
+      ? await chunksCol.find({ kind: "data" }).toArray()
+      : userNodeIds.length > 0
+      ? await chunksCol.find({ kind: "data", fileId: { $in: userNodeIds } }).toArray()
+      : [];
+
+    const userUsedBucketIds = new Set<string>();
+    if (!isSystemAdmin) {
+      for (const chunk of allChunks) {
+        for (const copy of chunk.copies) {
+          userUsedBucketIds.add(copy.bucketId.toString());
+        }
+      }
+    }
+
+    const query: any = isSystemAdmin
+      ? {}
+      : {
+          $or: [
+            { ownerId: auth.user._id },
+            ...(userUsedBucketIds.size > 0
+              ? [{
+                  ownerId: { $in: [null, undefined] as any },
+                }]
+              : []),
+          ],
+        };
+
+    const rawBuckets = await bucketsCol.find(query).sort({ createdAt: 1 }).toArray();
+    const buckets = isSystemAdmin
+      ? rawBuckets
+      : rawBuckets.filter(
+          (b) =>
+            (b.ownerId && b.ownerId.equals(auth.user._id)) ||
+            userUsedBucketIds.has(b._id.toString())
+        );
 
     const chunkSize = env.CHUNK_SIZE_BYTES;
 
     const formattedBuckets = buckets.map((bucket) => {
       const totalSlots = Math.floor(bucket.capacityBytes / chunkSize);
+      const isOwnedByCaller = Boolean(bucket.ownerId && bucket.ownerId.equals(auth.user._id));
       const occupied: Array<{
         slot: number;
         state: string;
@@ -65,12 +101,12 @@ export async function GET(req: NextRequest) {
 
       return {
         id: bucket._id.toString(),
-        label: bucket.label,
-        cloudAccountId: bucket.cloudAccountId,
-        cloudAccountAlias: bucket.cloudAccountAlias,
+        label: isSystemAdmin || isOwnedByCaller ? bucket.label : "Shared Cluster",
+        cloudAccountId: isSystemAdmin || isOwnedByCaller ? bucket.cloudAccountId : "Cluster",
+        cloudAccountAlias: isSystemAdmin || isOwnedByCaller ? bucket.cloudAccountAlias : "Shared Storage",
         capacityBytes: bucket.capacityBytes,
-        usedBytes: bucket.usedBytes,
-        reservedBytes: bucket.reservedBytes,
+        usedBytes: isSystemAdmin || isOwnedByCaller ? bucket.usedBytes : 0,
+        reservedBytes: isSystemAdmin || isOwnedByCaller ? bucket.reservedBytes : 0,
         status: bucket.status,
         totalSlots,
         occupied,

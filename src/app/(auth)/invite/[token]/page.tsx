@@ -50,63 +50,63 @@ export default function AcceptInvitePage() {
   };
 
   return (
-    <div className="min-h-screen bg-black text-white flex items-center justify-center p-4 font-sans select-none">
-      <div className="w-full max-w-md p-8 sm:p-9 rounded-3xl bg-zinc-950 border border-white/10 shadow-2xl space-y-6">
+    <div className="min-h-screen bg-slate-50 dark:bg-black text-slate-900 dark:text-white flex items-center justify-center p-4 font-sans select-none">
+      <div className="w-full max-w-md p-8 sm:p-9 rounded-3xl bg-white dark:bg-zinc-950 border border-slate-200 dark:border-white/10 shadow-xl space-y-6">
         <div className="text-center space-y-2">
           <div className="w-12 h-12 mx-auto rounded-2xl bg-gradient-to-tr from-red-600 to-rose-600 flex items-center justify-center text-white shadow-lg shadow-red-600/30">
             <Mail className="w-6 h-6" />
           </div>
-          <h1 className="text-xl font-bold">Accept Invitation</h1>
-          <p className="text-xs text-zinc-400">Complete your profile to join Custom Drive</p>
+          <h1 className="text-xl font-bold text-slate-900 dark:text-white">Accept Invitation</h1>
+          <p className="text-xs text-slate-500 dark:text-zinc-400">Complete your profile to join VoyagerDrive</p>
         </div>
 
         {error && (
-          <div className="p-3 bg-red-500/10 border border-red-500/20 text-red-400 text-xs rounded-xl text-center">
+          <div className="p-3 bg-red-500/10 border border-red-500/20 text-red-500 text-xs rounded-xl text-center font-medium">
             {error}
           </div>
         )}
 
         <form onSubmit={handleSubmit} className="space-y-4">
           <div>
-            <label className="text-xs font-semibold text-zinc-400 block mb-1">Your Full Name</label>
+            <label className="text-xs font-semibold text-slate-600 dark:text-zinc-400 block mb-1">Your Full Name</label>
             <input
               type="text"
               required
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder="Your Name"
-              className="w-full px-3.5 py-2.5 bg-black border border-white/10 rounded-xl text-xs text-white focus:outline-none focus:border-red-500"
+              className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-black border border-slate-200 dark:border-white/10 rounded-xl text-xs text-slate-900 dark:text-white focus:outline-none focus:border-red-500 shadow-inner"
             />
           </div>
 
           <div>
-            <label className="text-xs font-semibold text-zinc-400 block mb-1">Password (&ge;12 chars)</label>
+            <label className="text-xs font-semibold text-slate-600 dark:text-zinc-400 block mb-1">Password (&ge;12 chars)</label>
             <input
               type="password"
               required
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="Choose a password"
-              className="w-full px-3.5 py-2.5 bg-black border border-white/10 rounded-xl text-xs text-white focus:outline-none focus:border-red-500"
+              className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-black border border-slate-200 dark:border-white/10 rounded-xl text-xs text-slate-900 dark:text-white focus:outline-none focus:border-red-500 shadow-inner"
             />
           </div>
 
           <div>
-            <label className="text-xs font-semibold text-zinc-400 block mb-1">Confirm Password</label>
+            <label className="text-xs font-semibold text-slate-600 dark:text-zinc-400 block mb-1">Confirm Password</label>
             <input
               type="password"
               required
               value={confirmPassword}
               onChange={(e) => setConfirmPassword(e.target.value)}
               placeholder="Re-enter password"
-              className="w-full px-3.5 py-2.5 bg-black border border-white/10 rounded-xl text-xs text-white focus:outline-none focus:border-red-500"
+              className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-black border border-slate-200 dark:border-white/10 rounded-xl text-xs text-slate-900 dark:text-white focus:outline-none focus:border-red-500 shadow-inner"
             />
           </div>
 
           <button
             type="submit"
             disabled={loading}
-            className="w-full py-3 bg-red-600 hover:bg-red-500 text-white rounded-xl text-xs font-semibold shadow-lg shadow-red-600/30 transition-all hover:scale-[1.02] disabled:opacity-50 mt-2"
+            className="w-full py-3 bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white rounded-xl text-xs font-semibold shadow-lg shadow-red-600/30 transition-all hover:scale-[1.02] disabled:opacity-50 mt-2 cursor-pointer"
           >
             {loading ? "Joining..." : "Accept & Go to Drive"}
           </button>

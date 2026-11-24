@@ -23,8 +23,56 @@ export const DragDropOverlay: React.FC<DragDropOverlayProps> = ({
         onDragLeave?.();
       }}
       onDragOver={(e) => e.preventDefault()}
-      onDrop={(e) => {
+      onDrop={async (e) => {
         e.preventDefault();
+        if (!onFilesDropped) return;
+
+        const items = e.dataTransfer?.items;
+        if (items && items.length > 0 && "webkitGetAsEntry" in items[0]) {
+          const files: File[] = [];
+
+          const traverseEntry = async (entry: any, path = ""): Promise<void> => {
+            if (entry.isFile) {
+              await new Promise<void>((resolve) => {
+                entry.file((file: File) => {
+                  Object.defineProperty(file, "webkitRelativePath", {
+                    value: path ? `${path}/${file.name}` : file.name,
+                  });
+                  files.push(file);
+                  resolve();
+                });
+              });
+            } else if (entry.isDirectory) {
+              const dirReader = entry.createReader();
+              const readEntries = async (): Promise<any[]> => {
+                return new Promise((resolve) => {
+                  dirReader.readEntries((entries: any[]) => resolve(entries));
+                });
+              };
+
+              let entries: any[];
+              do {
+                entries = await readEntries();
+                for (const child of entries) {
+                  await traverseEntry(child, path ? `${path}/${entry.name}` : entry.name);
+                }
+              } while (entries.length > 0);
+            }
+          };
+
+          for (let i = 0; i < items.length; i++) {
+            const entry = items[i].webkitGetAsEntry();
+            if (entry) {
+              await traverseEntry(entry);
+            }
+          }
+
+          if (files.length > 0) {
+            onFilesDropped(files);
+            return;
+          }
+        }
+
         if (e.dataTransfer?.files?.length && onFilesDropped) {
           onFilesDropped(Array.from(e.dataTransfer.files));
         }

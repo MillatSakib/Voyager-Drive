@@ -63,8 +63,9 @@ export async function createContentStream(options: StreamChunkEngineOptions): Pr
       throw new NotFoundError(`Missing chunk index ${chunkIndex}`);
     }
 
-    // Try primary copy, fallback to replica if corrupt or offline
+    // Try healthy primary / replica copies first
     let storedBuffer: Buffer | null = null;
+    let successfulCopy: any = null;
     let lastErr: any = null;
 
     for (const copy of chunkDoc.copies) {
@@ -84,9 +85,38 @@ export async function createContentStream(options: StreamChunkEngineOptions): Pr
           copy.objectKey,
           signal
         );
+        successfulCopy = copy;
         break;
       } catch (err) {
         lastErr = err;
+      }
+    }
+
+    // Resilient Fallback: If no "ok" copy was found, attempt any available copy
+    if (!storedBuffer) {
+      for (const copy of chunkDoc.copies) {
+        const bucket = await bucketsCol.findOne({ _id: copy.bucketId });
+        if (!bucket || bucket.status === "offline") continue;
+
+        try {
+          storedBuffer = await store.get(
+            {
+              _id: bucket._id.toString(),
+              cloudAccountId: bucket.cloudAccountId,
+              bucketName: bucket.bucketName,
+              endpoint: bucket.endpoint,
+              credsEnc: bucket.credsEnc,
+            },
+            copy.objectKey,
+            signal
+          );
+          if (storedBuffer) {
+            successfulCopy = copy;
+            break;
+          }
+        } catch (err) {
+          lastErr = err;
+        }
       }
     }
 
@@ -102,6 +132,13 @@ export async function createContentStream(options: StreamChunkEngineOptions): Pr
       node.chunkCount,
       storedBuffer
     );
+
+    // If a previously flagged copy successfully decrypts, heal its state in DB
+    if (successfulCopy && successfulCopy.state !== "ok") {
+      successfulCopy.state = "ok";
+      successfulCopy.verifiedAt = new Date();
+      chunksCol.updateOne({ _id: chunkDoc._id }, { $set: { copies: chunkDoc.copies } }).catch(() => {});
+    }
 
     chunkCache.set(cacheKey, plainChunk);
     return plainChunk;

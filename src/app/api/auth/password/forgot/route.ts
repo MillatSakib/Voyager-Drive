@@ -20,7 +20,13 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
     const { email } = forgotSchema.parse(body);
 
-    // Rate limit: 3 requests per 10 minutes per email
+    // Rate limit: per-IP and per-email limits
+    const maxIpForgot = process.env.NODE_ENV === "development" ? 50 : 10;
+    const ipRate = await checkRateLimit(`forgot_pw_ip:${ip}`, maxIpForgot, 600);
+    if (!ipRate.allowed) {
+      throw new TooManyRequestsError("Too many password reset requests. Please wait.");
+    }
+
     const rateCheck = await checkRateLimit(`forgot_pw:${email}`, 3, 600);
     if (!rateCheck.allowed) {
       throw new TooManyRequestsError("Too many password reset requests. Please wait.");

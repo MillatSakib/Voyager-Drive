@@ -1,4 +1,4 @@
-# Multi-stage Dockerfile for Custom Drive (Node.js LTS, non-root, read-only FS capable)
+# Multi-stage Dockerfile for VoyagerDrive (Node.js LTS, non-root, read-only FS capable)
 FROM node:22-alpine AS builder
 
 WORKDIR /app

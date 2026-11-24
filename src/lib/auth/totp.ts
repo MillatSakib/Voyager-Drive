@@ -10,7 +10,7 @@ export interface TotpEnrollment {
   recoveryCodeHashes: string[];
 }
 
-export function generateTotp(email: string, issuer: string = "CustomDrive"): TotpEnrollment {
+export function generateTotp(email: string, issuer: string = "VoyagerDrive"): TotpEnrollment {
   const secret = new OTPAuth.Secret({ size: 20 });
   const totp = new OTPAuth.TOTP({
     issuer,

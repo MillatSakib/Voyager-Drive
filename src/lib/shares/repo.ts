@@ -44,6 +44,7 @@ export async function createShare(params: CreateShareParams): Promise<{ share: S
     ownerId: params.ownerId,
     kind: params.kind,
     tokenHash,
+    token: plainToken,
     email: params.email ? params.email.toLowerCase() : undefined,
     role: params.role || "viewer",
     allowDownload: params.allowDownload !== undefined ? params.allowDownload : true,
@@ -119,8 +120,8 @@ export async function requestShareOtp(share: ShareDoc, inputEmail: string, ip: s
   const targetEmail = share.email?.toLowerCase();
 
   if (targetEmail && cleanInput === targetEmail) {
-    // Generate 6-digit random code
-    const code = Math.floor(100000 + Math.random() * 900000).toString();
+    // Generate cryptographically random 6-digit code
+    const code = crypto.randomInt(100000, 1000000).toString();
     const codeHash = hashToken(code);
 
     const otpsCol = await collections.otps();
@@ -208,9 +209,19 @@ export async function createShareSession(shareId: ObjectId, email?: string): Pro
   return sessionToken;
 }
 
-export async function validateShareSession(shareId: ObjectId): Promise<ShareSessionDoc | null> {
-  const cookieStore = await cookies();
-  const token = cookieStore.get(SHARE_SESSION_COOKIE)?.value;
+export async function validateShareSession(
+  shareId: ObjectId,
+  req?: { cookies?: { get: (name: string) => { value: string } | undefined } }
+): Promise<ShareSessionDoc | null> {
+  let token = req?.cookies?.get?.(SHARE_SESSION_COOKIE)?.value;
+  if (!token) {
+    try {
+      const cookieStore = await cookies();
+      token = cookieStore.get(SHARE_SESSION_COOKIE)?.value;
+    } catch {
+      return null;
+    }
+  }
   if (!token) return null;
 
   const hashedId = hashToken(token);

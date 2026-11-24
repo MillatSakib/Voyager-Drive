@@ -11,13 +11,13 @@ export function inviteUserTemplate(data: { name: string; inviteUrl: string }) {
   const safeName = escapeHtml(data.name || "there");
   const safeUrl = escapeHtml(data.inviteUrl);
   return {
-    subject: "You're invited to join Custom Drive",
-    text: `Hello ${safeName},\n\nYou have been invited to join Custom Drive. Click the link below to accept your invitation and set up your account:\n\n${data.inviteUrl}\n\nThis link expires in 48 hours.`,
+    subject: "You're invited to join VoyagerDrive",
+    text: `Hello ${safeName},\n\nYou have been invited to join VoyagerDrive. Click the link below to accept your invitation and set up your account:\n\n${data.inviteUrl}\n\nThis link expires in 48 hours.`,
     html: `
       <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 560px; margin: 0 auto; padding: 24px; color: #111;">
-        <h2 style="margin-bottom: 16px;">Welcome to Custom Drive</h2>
+        <h2 style="margin-bottom: 16px;">Welcome to VoyagerDrive</h2>
         <p>Hello <strong>${safeName}</strong>,</p>
-        <p>You have been invited to join Custom Drive. Click the button below to accept your invitation:</p>
+        <p>You have been invited to join VoyagerDrive. Click the button below to accept your invitation:</p>
         <div style="margin: 24px 0;">
           <a href="${safeUrl}" style="background-color: #000; color: #fff; text-decoration: none; padding: 12px 24px; border-radius: 6px; font-weight: 500; display: inline-block;">Accept Invitation</a>
         </div>
@@ -49,7 +49,7 @@ export function otpTemplate(data: { code: string; purpose: string }) {
 export function passwordResetTemplate(data: { resetUrl: string }) {
   const safeUrl = escapeHtml(data.resetUrl);
   return {
-    subject: "Reset your Custom Drive password",
+    subject: "Reset your VoyagerDrive password",
     text: `Click the link below to reset your password:\n\n${data.resetUrl}\n\nThis link expires in 30 minutes. If you did not request this, please secure your account.`,
     html: `
       <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 560px; margin: 0 auto; padding: 24px; color: #111;">
@@ -72,7 +72,7 @@ export function shareInviteTemplate(data: { inviterName: string; nodeName: strin
 
   return {
     subject: `${safeInviter} shared "${safeNode}" with you`,
-    text: `${safeInviter} has shared "${data.nodeName}" with you on Custom Drive.\n\nAccess it here: ${data.shareUrl}`,
+    text: `${safeInviter} has shared "${data.nodeName}" with you on VoyagerDrive.\n\nAccess it here: ${data.shareUrl}`,
     html: `
       <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 560px; margin: 0 auto; padding: 24px; color: #111;">
         <h2>Item Shared With You</h2>

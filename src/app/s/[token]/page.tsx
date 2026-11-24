@@ -1,19 +1,88 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useMemo, useCallback } from "react";
 import { useParams } from "next/navigation";
 import {
-  Shield,
+  ShieldAlert,
   Lock,
   Mail,
   KeyRound,
   Download,
   File,
   Folder,
+  FolderOpen,
   ChevronRight,
+  Copy,
+  Check,
+  WrapText,
+  FileText,
+  Loader2,
+  Sun,
+  Moon,
+  LayoutGrid,
+  List,
   ArrowLeft,
+  Cloud,
+  Eye,
+  Search,
+  X,
 } from "lucide-react";
-import { downloadFile, formatBytes, formatDate } from "@/lib/utils";
+import { downloadFile, formatBytes } from "@/lib/utils";
+import { getInitialTextWrapPreference, saveTextWrapPreference } from "@/lib/mediaPreference";
+import { CloudFile } from "@/lib/types";
+import { AnimatedBackground } from "@/components/AnimatedBackground";
+import { FileCard } from "@/components/FileCard";
+import { FileTableRow } from "@/components/FileTableRow";
+import { VideoPlayer } from "@/components/media/VideoPlayer";
+import { AudioPlayer } from "@/components/media/AudioPlayer";
+import { ImageViewer } from "@/components/media/ImageViewer";
+import { PdfViewer } from "@/components/media/PdfViewer";
+import { isPdfFile } from "@/lib/pdfjs";
+import { FilePreviewModal, PreviewItem } from "@/components/FilePreviewModal";
+
+function ShareBrandBadge() {
+  return (
+    <div className="flex items-center gap-2.5 shrink-0 select-none">
+      <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-red-600 via-rose-600 to-red-700 text-white flex items-center justify-center shadow-lg shadow-red-600/30 border border-red-500/30">
+        <Cloud className="w-4 h-4 fill-white/10" />
+      </div>
+      <div className="hidden sm:flex items-baseline gap-1">
+        <span className="text-sm font-bold tracking-tight text-slate-900 dark:text-white">
+          Voyager
+        </span>
+        <span className="text-sm font-semibold text-red-600 dark:text-red-500">
+          Drive
+        </span>
+      </div>
+    </div>
+  );
+}
+
+function ShareThemeToggle({ isDark, onToggle }: { isDark: boolean; onToggle: () => void }) {
+  return (
+    <button
+      type="button"
+      onClick={onToggle}
+      data-theme-toggle="true"
+      aria-label={isDark ? "Switch to light mode" : "Switch to dark mode"}
+      className="p-2 text-slate-600 dark:text-slate-300 hover:text-red-500 dark:hover:text-red-400 rounded-xl hover:bg-red-500/10 border border-black/[0.06] dark:border-white/[0.12] bg-white/80 dark:bg-black/60 transition-all duration-300 hover:scale-105 active:scale-90 cursor-pointer overflow-hidden relative shadow-sm"
+      title={isDark ? "Switch to light mode" : "Switch to dark mode"}
+    >
+      <div className="relative w-4 h-4 flex items-center justify-center">
+        <Sun
+          className={`w-4 h-4 text-amber-400 absolute inset-0 transition-all duration-500 ease-[cubic-bezier(0.4,0,0.2,1)] ${
+            isDark ? "rotate-0 scale-100 opacity-100" : "-rotate-90 scale-50 opacity-0 pointer-events-none"
+          }`}
+        />
+        <Moon
+          className={`w-4 h-4 text-slate-700 dark:text-slate-200 absolute inset-0 transition-all duration-500 ease-[cubic-bezier(0.4,0,0.2,1)] ${
+            !isDark ? "rotate-0 scale-100 opacity-100" : "rotate-90 scale-50 opacity-0 pointer-events-none"
+          }`}
+        />
+      </div>
+    </button>
+  );
+}
 
 export default function ShareViewerPage() {
   const params = useParams();
@@ -24,6 +93,11 @@ export default function ShareViewerPage() {
   const [shareData, setShareData] = useState<any>(null);
   const [isUnlocked, setIsUnlocked] = useState(false);
 
+  // Theme & view state (read-only UI preferences)
+  const [isDark, setIsDark] = useState(true);
+  const [viewMode, setViewMode] = useState<"grid" | "list">("grid");
+  const [searchQuery, setSearchQuery] = useState("");
+
   // Password state
   const [password, setPassword] = useState("");
   const [passwordError, setPasswordError] = useState("");
@@ -32,12 +106,99 @@ export default function ShareViewerPage() {
   const [emailInput, setEmailInput] = useState("");
   const [otpSent, setOtpSent] = useState(false);
   const [otpCode, setOtpCode] = useState("");
-  const [otpMsg, setOtpMsg] = useState("");
   const [otpError, setOtpError] = useState("");
+  const [otpMsg, setOtpMsg] = useState("");
 
   // Folder browse state
   const [folderNodes, setFolderNodes] = useState<any[]>([]);
+  const [folderLoading, setFolderLoading] = useState(false);
   const [currentFolderId, setCurrentFolderId] = useState<string | null>(null);
+  const [breadcrumbs, setBreadcrumbs] = useState<{ id: string; name: string }[]>([]);
+
+  // Preview file inside folder modal state
+  const [previewFile, setPreviewFile] = useState<PreviewItem | null>(null);
+
+  // Text / Code preview state (for direct single file share)
+  const [textContent, setTextContent] = useState<string | null>(null);
+  const [isLoadingText, setIsLoadingText] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [isWrapped, setIsWrapped] = useState<boolean>(() => getInitialTextWrapPreference());
+
+  // Sync Light/Dark theme with document.documentElement
+  useEffect(() => {
+    const isCurrentlyDark = document.documentElement.classList.contains("dark");
+    setIsDark(isCurrentlyDark);
+
+    const savedView = localStorage.getItem("custom_drive_share_view");
+    if (savedView === "grid" || savedView === "list") {
+      setViewMode(savedView);
+    }
+
+    const observer = new MutationObserver(() => {
+      setIsDark(document.documentElement.classList.contains("dark"));
+    });
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["class"],
+    });
+    return () => observer.disconnect();
+  }, []);
+
+  const handleToggleTheme = useCallback(() => {
+    const isCurrentlyDark = document.documentElement.classList.contains("dark");
+    const nextDark = !isCurrentlyDark;
+    if (nextDark) {
+      document.documentElement.classList.add("dark");
+      localStorage.setItem("custom_drive_theme", "dark");
+      localStorage.setItem("seyam_drive_theme", "dark");
+    } else {
+      document.documentElement.classList.remove("dark");
+      localStorage.setItem("custom_drive_theme", "light");
+      localStorage.setItem("seyam_drive_theme", "light");
+    }
+    setIsDark(nextDark);
+  }, []);
+
+  const handleSetViewMode = useCallback((mode: "grid" | "list") => {
+    setViewMode(mode);
+    localStorage.setItem("custom_drive_share_view", mode);
+  }, []);
+
+  useEffect(() => {
+    setIsWrapped(getInitialTextWrapPreference());
+    const handleWrapChange = (e: any) => {
+      if (e.detail && typeof e.detail.isWrapped === "boolean") {
+        setIsWrapped(e.detail.isWrapped);
+      }
+    };
+    window.addEventListener("text-wrap-preference-change", handleWrapChange);
+    return () => window.removeEventListener("text-wrap-preference-change", handleWrapChange);
+  }, []);
+
+  const handleToggleWrap = () => {
+    const nextVal = !isWrapped;
+    setIsWrapped(nextVal);
+    saveTextWrapPreference(nextVal);
+  };
+
+  const loadFolderContents = async (folderId: string) => {
+    try {
+      setFolderLoading(true);
+      setSearchQuery("");
+      const res = await fetch(`/api/s/${token}/nodes?parentId=${folderId}`);
+      const data = await res.json();
+      if (data.ok) {
+        setFolderNodes(data.nodes || []);
+        setCurrentFolderId(folderId);
+      } else {
+        setFolderNodes([]);
+      }
+    } catch {
+      setFolderNodes([]);
+    } finally {
+      setFolderLoading(false);
+    }
+  };
 
   const fetchShareInfo = async () => {
     try {
@@ -50,9 +211,14 @@ export default function ShareViewerPage() {
         return;
       }
       setShareData(data);
-      setIsUnlocked(data.share.isUnlocked);
-      if (data.node.type === "folder" && data.share.isUnlocked) {
-        loadFolderContents(data.node.id);
+      const unlocked = Boolean(data.share?.isUnlocked);
+      setIsUnlocked(unlocked);
+
+      if (data.node.type === "folder") {
+        setBreadcrumbs([{ id: data.node.id, name: data.node.name }]);
+        if (unlocked) {
+          await loadFolderContents(data.node.id);
+        }
       }
     } catch {
       setError("Failed to open share link");
@@ -61,20 +227,51 @@ export default function ShareViewerPage() {
     }
   };
 
-  const loadFolderContents = async (folderId: string) => {
-    try {
-      const res = await fetch(`/api/s/${token}/nodes?parentId=${folderId}`);
-      const data = await res.json();
-      if (data.ok) {
-        setFolderNodes(data.nodes || []);
-        setCurrentFolderId(folderId);
-      }
-    } catch {}
-  };
-
   useEffect(() => {
     if (token) fetchShareInfo();
   }, [token]);
+
+  // If unlocked becomes true after initial render, load folder if needed
+  useEffect(() => {
+    if (isUnlocked && shareData?.node?.type === "folder" && folderNodes.length === 0) {
+      loadFolderContents(currentFolderId || shareData.node.id);
+    }
+  }, [isUnlocked, shareData?.node?.id]);
+
+  // For single text/code file previews
+  useEffect(() => {
+    if (isUnlocked && shareData?.node && shareData.node.type === "file") {
+      const n = shareData.node;
+      const isText =
+        n.category === "code" ||
+        n.mime?.startsWith("text/") ||
+        n.name.endsWith(".txt") ||
+        n.name.endsWith(".md") ||
+        n.name.endsWith(".json") ||
+        n.name.endsWith(".csv") ||
+        n.name.endsWith(".log") ||
+        n.name.endsWith(".env") ||
+        n.name.endsWith(".js") ||
+        n.name.endsWith(".ts") ||
+        n.name.endsWith(".py") ||
+        n.name.endsWith(".html") ||
+        n.name.endsWith(".css");
+
+      if (isText) {
+        setIsLoadingText(true);
+        fetch(`/api/s/${token}/nodes/${n.id}/content?disposition=inline`)
+          .then((r) => r.text())
+          .then((t) => {
+            setTextContent(t);
+            setIsLoadingText(false);
+          })
+          .catch(() => {
+            setTextContent("Failed to load text preview.");
+            setIsLoadingText(false);
+          });
+      }
+    }
+  }, [isUnlocked, shareData?.node?.id, token]);
 
   const handlePasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -139,12 +336,116 @@ export default function ShareViewerPage() {
     }
   };
 
+  const handleOpenFolder = useCallback(
+    (folderId: string) => {
+      const target = folderNodes.find((n) => n.id === folderId);
+      const folderName = target?.name || "Folder";
+      loadFolderContents(folderId);
+      setBreadcrumbs((prev) => [...prev, { id: folderId, name: folderName }]);
+    },
+    [folderNodes]
+  );
+
+  const handleNavigateBreadcrumb = (index: number) => {
+    const target = breadcrumbs[index];
+    if (target) {
+      loadFolderContents(target.id);
+      setBreadcrumbs((prev) => prev.slice(0, index + 1));
+    }
+  };
+
+  const filteredRawNodes = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return folderNodes;
+    return folderNodes.filter((n) => (n.name || "").toLowerCase().includes(q));
+  }, [folderNodes, searchQuery]);
+
+  const mappedNodes: CloudFile[] = useMemo(() => {
+    const shareAllowDownload = Boolean(shareData?.share?.allowDownload);
+    return filteredRawNodes.map((child) => {
+      const isFolder = child.type === "folder";
+      const canDl = Boolean(child.canDownload ?? (shareAllowDownload && !child.downloadRestricted));
+      const effectiveRestricted = isFolder
+        ? Boolean(child.downloadRestricted || !shareAllowDownload)
+        : Boolean(child.downloadRestricted || !canDl);
+
+      return {
+        id: child.id,
+        key: child.id,
+        name: child.name,
+        size: child.size ?? 0,
+        sizeFormatted: child.sizeFormatted || formatBytes(child.size ?? 0),
+        lastModified: child.updatedAt || new Date().toISOString(),
+        contentType: child.mime || "application/octet-stream",
+        category: (child.category || (isFolder ? "folder" : "other")) as CloudFile["category"],
+        isFolder,
+        parentId: child.parentId ?? currentFolderId,
+        previewUrl: !isFolder ? `/api/s/${token}/nodes/${child.id}/content?disposition=inline` : undefined,
+        downloadUrl: !isFolder && canDl ? `/api/s/${token}/nodes/${child.id}/content?disposition=attachment` : undefined,
+        downloadRestricted: effectiveRestricted,
+        ownDownloadRestricted: canDl ? child.ownDownloadRestricted : undefined,
+        allowDownload: canDl,
+      };
+    });
+  }, [filteredRawNodes, shareData?.share?.allowDownload, currentFolderId, token]);
+
+  const folderItems = useMemo(() => mappedNodes.filter((f) => f.isFolder), [mappedNodes]);
+  const fileItems = useMemo(() => mappedNodes.filter((f) => !f.isFolder), [mappedNodes]);
+
+  const openPreviewFromCard = useCallback(
+    (file: CloudFile) => {
+      const raw = folderNodes.find((c) => c.id === file.id);
+      const canDl = Boolean(
+        raw ? raw.canDownload ?? (shareData?.share?.allowDownload && !raw.downloadRestricted) : file.allowDownload
+      );
+      setPreviewFile({
+        id: file.id!,
+        name: file.name,
+        category: file.category,
+        mime: file.contentType,
+        sizeFormatted: file.sizeFormatted,
+        updatedAt: file.lastModified,
+        contentUrl: `/api/s/${token}/nodes/${file.id}/content?disposition=inline`,
+        allowDownload: canDl,
+        downloadRestricted: Boolean(file.downloadRestricted || !canDl),
+      });
+    },
+    [folderNodes, shareData?.share?.allowDownload, token]
+  );
+
+  const previewItemsList = useMemo(() => {
+    const shareAllowDownload = Boolean(shareData?.share?.allowDownload);
+    return folderNodes
+      .filter((c) => c.type === "file")
+      .map((c) => {
+        const canDl = Boolean(c.canDownload ?? (shareAllowDownload && !c.downloadRestricted));
+        return {
+          id: c.id,
+          name: c.name,
+          category: c.category,
+          mime: c.mime,
+          sizeFormatted: c.sizeFormatted,
+          updatedAt: c.updatedAt,
+          contentUrl: `/api/s/${token}/nodes/${c.id}/content?disposition=inline`,
+          allowDownload: canDl,
+          downloadRestricted: Boolean(c.downloadRestricted || !canDl),
+        };
+      });
+  }, [folderNodes, shareData?.share?.allowDownload, token]);
+
   if (loading) {
     return (
-      <div className="min-h-screen bg-black text-white flex items-center justify-center font-sans">
-        <div className="flex flex-col items-center gap-4">
-          <div className="w-10 h-10 border-2 border-red-500 border-t-transparent rounded-full animate-spin" />
-          <p className="text-xs text-zinc-400">Loading shared item...</p>
+      <div className="relative min-h-screen bg-slate-50 dark:bg-black text-slate-900 dark:text-slate-100 font-sans flex flex-col overflow-x-hidden">
+        <AnimatedBackground />
+        <header className="sticky top-0 z-30 h-16 border-b border-black/[0.08] dark:border-white/[0.08] px-4 sm:px-6 flex items-center justify-between bg-white/80 dark:bg-black/80 backdrop-blur-xl">
+          <ShareBrandBadge />
+          <ShareThemeToggle isDark={isDark} onToggle={handleToggleTheme} />
+        </header>
+        <div className="flex-1 flex items-center justify-center p-4">
+          <div className="flex flex-col items-center gap-4">
+            <div className="w-10 h-10 border-2 border-red-500 border-t-transparent rounded-full animate-spin" />
+            <p className="text-xs text-slate-500 dark:text-zinc-400">Loading shared item...</p>
+          </div>
         </div>
       </div>
     );
@@ -152,15 +453,22 @@ export default function ShareViewerPage() {
 
   if (error || !shareData) {
     return (
-      <div className="min-h-screen bg-black text-white flex items-center justify-center p-4 font-sans">
-        <div className="max-w-md w-full p-8 rounded-3xl bg-zinc-950 border border-white/10 text-center space-y-4">
-          <div className="w-12 h-12 mx-auto rounded-full bg-red-500/10 text-red-500 flex items-center justify-center">
-            <Lock className="w-6 h-6" />
+      <div className="relative min-h-screen bg-slate-50 dark:bg-black text-slate-900 dark:text-slate-100 font-sans flex flex-col overflow-x-hidden">
+        <AnimatedBackground />
+        <header className="sticky top-0 z-30 h-16 border-b border-black/[0.08] dark:border-white/[0.08] px-4 sm:px-6 flex items-center justify-between bg-white/80 dark:bg-black/80 backdrop-blur-xl">
+          <ShareBrandBadge />
+          <ShareThemeToggle isDark={isDark} onToggle={handleToggleTheme} />
+        </header>
+        <div className="flex-1 flex items-center justify-center p-4">
+          <div className="max-w-md w-full p-8 rounded-3xl bg-white/90 dark:bg-zinc-950/90 backdrop-blur-md border border-slate-200 dark:border-white/10 text-center space-y-4 shadow-xl">
+            <div className="w-12 h-12 mx-auto rounded-full bg-red-500/10 text-red-500 flex items-center justify-center border border-red-500/20">
+              <Lock className="w-6 h-6" />
+            </div>
+            <h2 className="text-lg font-semibold text-slate-900 dark:text-white">Access Denied</h2>
+            <p className="text-xs text-slate-500 dark:text-zinc-400 leading-relaxed">
+              {error || "This share link is invalid, has expired, or was revoked."}
+            </p>
           </div>
-          <h2 className="text-lg font-semibold">Access Denied</h2>
-          <p className="text-xs text-zinc-400 leading-relaxed">
-            {error || "This share link is invalid, has expired, or was revoked."}
-          </p>
         </div>
       </div>
     );
@@ -171,34 +479,41 @@ export default function ShareViewerPage() {
   // 1. Password Gate
   if (share.requiresPassword && !isUnlocked) {
     return (
-      <div className="min-h-screen bg-black text-white flex items-center justify-center p-4 font-sans">
-        <div className="max-w-md w-full p-8 rounded-3xl bg-zinc-950 border border-white/10 text-center space-y-6">
-          <div className="w-12 h-12 mx-auto rounded-2xl bg-zinc-900 border border-white/10 text-zinc-200 flex items-center justify-center">
-            <KeyRound className="w-6 h-6 text-red-500" />
+      <div className="relative min-h-screen bg-slate-50 dark:bg-black text-slate-900 dark:text-slate-100 font-sans flex flex-col overflow-x-hidden">
+        <AnimatedBackground />
+        <header className="sticky top-0 z-30 h-16 border-b border-black/[0.08] dark:border-white/[0.08] px-4 sm:px-6 flex items-center justify-between bg-white/80 dark:bg-black/80 backdrop-blur-xl">
+          <ShareBrandBadge />
+          <ShareThemeToggle isDark={isDark} onToggle={handleToggleTheme} />
+        </header>
+        <div className="flex-1 flex items-center justify-center p-4">
+          <div className="max-w-md w-full p-8 rounded-3xl bg-white/90 dark:bg-zinc-950/90 backdrop-blur-md border border-slate-200 dark:border-white/10 text-center space-y-6 shadow-xl">
+            <div className="w-12 h-12 mx-auto rounded-2xl bg-slate-100 dark:bg-zinc-900 border border-slate-200 dark:border-white/10 text-slate-700 dark:text-zinc-200 flex items-center justify-center">
+              <KeyRound className="w-6 h-6 text-red-500" />
+            </div>
+            <div>
+              <h2 className="text-lg font-semibold text-slate-900 dark:text-white">Password Protected</h2>
+              <p className="text-xs text-slate-500 dark:text-zinc-400 mt-1">
+                Enter the password to access &ldquo;{node.name}&rdquo;
+              </p>
+            </div>
+            <form onSubmit={handlePasswordSubmit} className="space-y-4">
+              <input
+                type="password"
+                placeholder="Enter password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                className="w-full px-4 py-2.5 bg-slate-50 dark:bg-black border border-slate-200 dark:border-white/10 rounded-xl text-sm text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-zinc-500 focus:outline-none focus:border-red-500 shadow-inner"
+                required
+              />
+              {passwordError && <p className="text-xs text-red-500">{passwordError}</p>}
+              <button
+                type="submit"
+                className="w-full py-2.5 bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white rounded-xl text-sm font-semibold transition-colors cursor-pointer shadow-md shadow-red-600/30"
+              >
+                Unlock
+              </button>
+            </form>
           </div>
-          <div>
-            <h2 className="text-lg font-semibold">Password Protected</h2>
-            <p className="text-xs text-zinc-400 mt-1">
-              Enter the password to access &ldquo;{node.name}&rdquo;
-            </p>
-          </div>
-          <form onSubmit={handlePasswordSubmit} className="space-y-4">
-            <input
-              type="password"
-              placeholder="Enter password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              className="w-full px-4 py-2.5 bg-black border border-white/10 rounded-xl text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-red-500"
-              required
-            />
-            {passwordError && <p className="text-xs text-red-400">{passwordError}</p>}
-            <button
-              type="submit"
-              className="w-full py-2.5 bg-red-600 hover:bg-red-500 text-white rounded-xl text-sm font-semibold transition-colors"
-            >
-              Unlock
-            </button>
-          </form>
         </div>
       </div>
     );
@@ -207,57 +522,64 @@ export default function ShareViewerPage() {
   // 2. Email OTP Gate
   if (share.requiresOtp && !isUnlocked) {
     return (
-      <div className="min-h-screen bg-black text-white flex items-center justify-center p-4 font-sans">
-        <div className="max-w-md w-full p-8 rounded-3xl bg-zinc-950 border border-white/10 text-center space-y-6">
-          <div className="w-12 h-12 mx-auto rounded-2xl bg-zinc-900 border border-white/10 text-zinc-200 flex items-center justify-center">
-            <Mail className="w-6 h-6 text-red-500" />
-          </div>
-          <div>
-            <h2 className="text-lg font-semibold">Verify Your Identity</h2>
-            <p className="text-xs text-zinc-400 mt-1">
-              This item was shared with {share.invitedEmail || "a specific email address"}.
-            </p>
-          </div>
+      <div className="relative min-h-screen bg-slate-50 dark:bg-black text-slate-900 dark:text-slate-100 font-sans flex flex-col overflow-x-hidden">
+        <AnimatedBackground />
+        <header className="sticky top-0 z-30 h-16 border-b border-black/[0.08] dark:border-white/[0.08] px-4 sm:px-6 flex items-center justify-between bg-white/80 dark:bg-black/80 backdrop-blur-xl">
+          <ShareBrandBadge />
+          <ShareThemeToggle isDark={isDark} onToggle={handleToggleTheme} />
+        </header>
+        <div className="flex-1 flex items-center justify-center p-4">
+          <div className="max-w-md w-full p-8 rounded-3xl bg-white/90 dark:bg-zinc-950/90 backdrop-blur-md border border-slate-200 dark:border-white/10 text-center space-y-6 shadow-xl">
+            <div className="w-12 h-12 mx-auto rounded-2xl bg-slate-100 dark:bg-zinc-900 border border-slate-200 dark:border-white/10 text-slate-700 dark:text-zinc-200 flex items-center justify-center">
+              <Mail className="w-6 h-6 text-red-500" />
+            </div>
+            <div>
+              <h2 className="text-lg font-semibold text-slate-900 dark:text-white">Verify Your Identity</h2>
+              <p className="text-xs text-slate-500 dark:text-zinc-400 mt-1">
+                This item was shared with {share.invitedEmail || "a specific email address"}.
+              </p>
+            </div>
 
-          {!otpSent ? (
-            <form onSubmit={handleOtpRequest} className="space-y-4">
-              <input
-                type="email"
-                placeholder="Enter your email"
-                value={emailInput}
-                onChange={(e) => setEmailInput(e.target.value)}
-                className="w-full px-4 py-2.5 bg-black border border-white/10 rounded-xl text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-red-500"
-                required
-              />
-              {otpError && <p className="text-xs text-red-400">{otpError}</p>}
-              <button
-                type="submit"
-                className="w-full py-2.5 bg-red-600 hover:bg-red-500 text-white rounded-xl text-sm font-semibold transition-colors"
-              >
-                Send Verification Code
-              </button>
-            </form>
-          ) : (
-            <form onSubmit={handleOtpVerify} className="space-y-4">
-              <p className="text-xs text-emerald-400">{otpMsg}</p>
-              <input
-                type="text"
-                maxLength={6}
-                placeholder="6-digit code"
-                value={otpCode}
-                onChange={(e) => setOtpCode(e.target.value)}
-                className="w-full px-4 py-2.5 bg-black border border-white/10 rounded-xl text-center text-lg font-mono tracking-widest text-white focus:outline-none focus:border-red-500"
-                required
-              />
-              {otpError && <p className="text-xs text-red-400">{otpError}</p>}
-              <button
-                type="submit"
-                className="w-full py-2.5 bg-red-600 hover:bg-red-500 text-white rounded-xl text-sm font-semibold transition-colors"
-              >
-                Verify & Open
-              </button>
-            </form>
-          )}
+            {!otpSent ? (
+              <form onSubmit={handleOtpRequest} className="space-y-4">
+                <input
+                  type="email"
+                  placeholder="Enter your email"
+                  value={emailInput}
+                  onChange={(e) => setEmailInput(e.target.value)}
+                  className="w-full px-4 py-2.5 bg-slate-50 dark:bg-black border border-slate-200 dark:border-white/10 rounded-xl text-sm text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-zinc-500 focus:outline-none focus:border-red-500 shadow-inner"
+                  required
+                />
+                {otpError && <p className="text-xs text-red-500">{otpError}</p>}
+                <button
+                  type="submit"
+                  className="w-full py-2.5 bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white rounded-xl text-sm font-semibold transition-colors cursor-pointer shadow-md shadow-red-600/30"
+                >
+                  Send Verification Code
+                </button>
+              </form>
+            ) : (
+              <form onSubmit={handleOtpVerify} className="space-y-4">
+                <p className="text-xs text-emerald-600 dark:text-emerald-400 font-medium">{otpMsg}</p>
+                <input
+                  type="text"
+                  maxLength={6}
+                  placeholder="6-digit code"
+                  value={otpCode}
+                  onChange={(e) => setOtpCode(e.target.value)}
+                  className="w-full px-4 py-2.5 bg-slate-50 dark:bg-black border border-slate-200 dark:border-white/10 rounded-xl text-center text-lg font-mono tracking-widest text-slate-900 dark:text-white focus:outline-none focus:border-red-500 shadow-inner"
+                  required
+                />
+                {otpError && <p className="text-xs text-red-500">{otpError}</p>}
+                <button
+                  type="submit"
+                  className="w-full py-2.5 bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white rounded-xl text-sm font-semibold transition-colors cursor-pointer shadow-md shadow-red-600/30"
+                >
+                  Verify & Open
+                </button>
+              </form>
+            )}
+          </div>
         </div>
       </div>
     );
@@ -266,99 +588,371 @@ export default function ShareViewerPage() {
   // 3. Unlocked Content View (File or Folder)
   const contentUrl = `/api/s/${token}/nodes/${node.id}/content?disposition=inline`;
   const downloadUrl = `/api/s/${token}/nodes/${node.id}/content?disposition=attachment`;
+  const canDownloadRoot = Boolean(share.allowDownload && !node.downloadRestricted);
 
   return (
-    <div className="min-h-screen bg-black text-white font-sans flex flex-col">
-      {/* Top Bar */}
-      <header className="h-16 border-b border-white/10 px-6 flex items-center justify-between bg-zinc-950/80 backdrop-blur-md">
-        <div className="flex items-center gap-3">
-          <span className="text-xs px-2.5 py-1 rounded-lg uppercase tracking-wider font-semibold bg-red-500/10 text-red-400 border border-red-500/20">
-            {node.category}
+    <div className="relative min-h-screen bg-slate-50 dark:bg-black text-slate-900 dark:text-slate-100 font-sans flex flex-col overflow-x-hidden">
+      <AnimatedBackground />
+
+      {/* Top Glassmorphic Bar matching VoyagerDrive Navbar */}
+      <header className="sticky top-0 z-30 h-16 border-b border-black/[0.08] dark:border-white/[0.08] px-4 sm:px-6 flex items-center justify-between gap-3 bg-white/80 dark:bg-black/80 backdrop-blur-xl shadow-sm">
+        <div className="flex items-center gap-3 min-w-0">
+          <ShareBrandBadge />
+          <div className="h-5 w-px bg-black/[0.08] dark:bg-white/[0.12] shrink-0" />
+          <span className="text-[11px] px-2.5 py-0.5 rounded-md uppercase tracking-wider font-semibold bg-red-500/10 text-red-600 dark:text-red-400 border border-red-500/20 shrink-0">
+            {node.type === "folder" ? "Folder" : node.category}
           </span>
-          <h1 className="text-sm md:text-base font-semibold truncate max-w-md">{node.name}</h1>
+          <h1 className="text-sm sm:text-base font-semibold text-slate-900 dark:text-white truncate max-w-[180px] sm:max-w-xs md:max-w-md" title={node.name}>
+            {node.name}
+          </h1>
+          {node.type === "file" && node.sizeFormatted && (
+            <span className="hidden lg:inline-block text-[11px] font-mono text-slate-500 dark:text-zinc-400 shrink-0">
+              {node.sizeFormatted}
+            </span>
+          )}
         </div>
 
-        {share.allowDownload && (
-          <button
-            onClick={() => downloadFile(downloadUrl, node.name)}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white text-xs font-semibold shadow-lg shadow-red-600/30 transition-all hover:scale-105"
-          >
-            <Download className="w-4 h-4" />
-            Download ({node.sizeFormatted})
-          </button>
-        )}
+        <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
+          <span className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-slate-100 dark:bg-zinc-900 border border-black/[0.06] dark:border-white/[0.1] text-[11px] font-medium text-slate-600 dark:text-zinc-300">
+            <Eye className="w-3.5 h-3.5 text-slate-500 dark:text-zinc-400" />
+            <span>View Only</span>
+          </span>
+
+          {canDownloadRoot ? (
+            node.type === "file" ? (
+              <button
+                onClick={() => downloadFile(downloadUrl, node.name)}
+                className="inline-flex items-center gap-2 px-3 sm:px-4 py-2 rounded-xl bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white text-xs font-semibold shadow-lg shadow-red-600/30 transition-all hover:scale-105 active:scale-95 cursor-pointer"
+              >
+                <Download className="w-4 h-4" />
+                <span className="hidden sm:inline">Download ({node.sizeFormatted})</span>
+                <span className="sm:hidden">Download</span>
+              </button>
+            ) : null
+          ) : (
+            <div
+              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-xl bg-rose-500/10 text-rose-600 dark:text-rose-400 border border-rose-500/20 text-xs font-semibold"
+              title="Download restricted by owner"
+            >
+              <ShieldAlert className="w-4 h-4 shrink-0" />
+              <span className="hidden sm:inline">Download Restricted</span>
+            </div>
+          )}
+
+          <ShareThemeToggle isDark={isDark} onToggle={handleToggleTheme} />
+        </div>
       </header>
 
       {/* Main Content Area */}
-      <main className="flex-1 p-6 flex flex-col items-center justify-center overflow-auto">
+      <main className="flex-1 w-full max-w-7xl mx-auto p-4 sm:p-6 lg:p-8 flex flex-col">
         {node.type === "folder" ? (
-          <div className="w-full max-w-4xl space-y-4">
-            <h2 className="text-sm font-semibold text-zinc-400">Folder contents</h2>
-            <div className="divide-y divide-white/5 rounded-2xl border border-white/10 bg-zinc-950 overflow-hidden">
-              {folderNodes.length === 0 ? (
-                <p className="p-8 text-center text-xs text-zinc-500">Folder is empty.</p>
-              ) : (
-                folderNodes.map((child) => (
-                  <div
-                    key={child.id}
-                    className="p-4 flex items-center justify-between hover:bg-white/[0.03] transition-colors"
-                  >
-                    <div className="flex items-center gap-3">
-                      {child.type === "folder" ? (
-                        <Folder className="w-5 h-5 text-amber-500" />
-                      ) : (
-                        <File className="w-5 h-5 text-red-500" />
-                      )}
-                      <div>
-                        <p className="text-xs font-medium text-white">{child.name}</p>
-                        <p className="text-[11px] text-zinc-500">{child.sizeFormatted}</p>
-                      </div>
-                    </div>
-                    {share.allowDownload && child.type === "file" && (
-                      <button
-                        onClick={() =>
-                          downloadFile(
-                            `/api/s/${token}/nodes/${child.id}/content?disposition=attachment`,
-                            child.name
-                          )
-                        }
-                        className="p-2 text-zinc-400 hover:text-white"
-                        title="Download"
-                      >
-                        <Download className="w-4 h-4" />
-                      </button>
-                    )}
-                  </div>
-                ))
-              )}
-            </div>
-          </div>
-        ) : (
-          <div className="w-full max-w-4xl h-[70vh] flex items-center justify-center rounded-3xl border border-white/10 bg-zinc-950 overflow-hidden relative p-4">
-            {node.category === "image" ? (
-              // eslint-disable-next-line @next/next/no-img-element
-              <img src={contentUrl} alt={node.name} className="max-h-full max-w-full object-contain rounded-xl" />
-            ) : node.category === "video" ? (
-              <video src={contentUrl} controls className="max-h-full max-w-full rounded-xl" />
-            ) : node.name.toLowerCase().endsWith(".pdf") ? (
-              <iframe src={`${contentUrl}#toolbar=0`} className="w-full h-full rounded-xl bg-white" title={node.name} />
-            ) : (
-              <div className="text-center space-y-3">
-                <File className="w-16 h-16 mx-auto text-red-500" />
-                <p className="text-xs text-zinc-400">Preview not available for this format</p>
-                {share.allowDownload && (
+          <div className="w-full space-y-5">
+            {/* Toolbar: Breadcrumbs + Filter + Count + Grid/List Switcher */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-2 border-b border-black/[0.06] dark:border-white/[0.06]">
+              {/* Left: Back button & Breadcrumbs */}
+              <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-zinc-400 flex-wrap min-w-0">
+                {breadcrumbs.length > 1 && (
                   <button
-                    onClick={() => downloadFile(downloadUrl, node.name)}
-                    className="px-5 py-2.5 rounded-xl bg-red-600 hover:bg-red-500 text-white text-xs font-semibold"
+                    type="button"
+                    onClick={() => handleNavigateBreadcrumb(breadcrumbs.length - 2)}
+                    className="p-1.5 rounded-xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300 hover:text-red-500 dark:hover:text-red-400 shadow-sm transition-colors cursor-pointer"
+                    title="Back to parent folder"
                   >
-                    Download File
+                    <ArrowLeft className="w-3.5 h-3.5" />
                   </button>
                 )}
+
+                <div className="flex items-center gap-1 flex-wrap min-w-0">
+                  {breadcrumbs.map((b, idx) => (
+                    <React.Fragment key={b.id}>
+                      {idx > 0 && <ChevronRight className="w-3.5 h-3.5 text-slate-400 dark:text-zinc-600 shrink-0" />}
+                      <button
+                        type="button"
+                        onClick={() => handleNavigateBreadcrumb(idx)}
+                        className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-lg transition-colors cursor-pointer truncate max-w-[180px] sm:max-w-xs ${
+                          idx === breadcrumbs.length - 1
+                            ? "font-semibold text-slate-900 dark:text-white bg-black/[0.04] dark:bg-white/[0.06]"
+                            : "hover:text-red-500 dark:hover:text-red-400 hover:bg-black/[0.03] dark:hover:bg-white/[0.04]"
+                        }`}
+                      >
+                        {idx === 0 && <Folder className="w-3.5 h-3.5 text-red-500 fill-red-500/20 shrink-0" />}
+                        <span className="truncate">{b.name}</span>
+                      </button>
+                    </React.Fragment>
+                  ))}
+                </div>
+              </div>
+
+              {/* Right: Local Search + Item count + View Mode Toggle */}
+              <div className="flex items-center gap-2 sm:gap-3 self-end sm:self-auto">
+                {/* Read-only local folder filter */}
+                <div className="relative w-44 sm:w-56">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Filter in folder..."
+                    className="w-full pl-8 pr-7 py-1.5 rounded-xl bg-white/90 dark:bg-zinc-900/90 border border-slate-200 dark:border-white/10 text-xs text-slate-800 dark:text-slate-100 placeholder-slate-400 dark:placeholder-zinc-500 focus:outline-none focus:border-red-500 shadow-sm"
+                  />
+                  {searchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setSearchQuery("")}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-red-500 cursor-pointer"
+                      title="Clear filter"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+
+                <span className="hidden md:inline-block text-xs text-slate-500 dark:text-zinc-400 font-medium whitespace-nowrap">
+                  {mappedNodes.length} {mappedNodes.length === 1 ? "item" : "items"}
+                </span>
+
+                {/* Grid / List View Switcher */}
+                <div className="flex items-center bg-slate-200/80 dark:bg-zinc-900 p-0.5 rounded-xl border border-slate-200 dark:border-white/10 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => handleSetViewMode("grid")}
+                    className={`p-1.5 rounded-lg cursor-pointer transition-colors ${
+                      viewMode === "grid"
+                        ? "bg-white dark:bg-white/10 text-slate-900 dark:text-white shadow-sm"
+                        : "text-slate-500 dark:text-zinc-500 hover:text-slate-900 dark:hover:text-white"
+                    }`}
+                    title="Grid View"
+                  >
+                    <LayoutGrid className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSetViewMode("list")}
+                    className={`p-1.5 rounded-lg cursor-pointer transition-colors ${
+                      viewMode === "list"
+                        ? "bg-white dark:bg-white/10 text-slate-900 dark:text-white shadow-sm"
+                        : "text-slate-500 dark:text-zinc-500 hover:text-slate-900 dark:hover:text-white"
+                    }`}
+                    title="List View"
+                  >
+                    <List className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Folder Contents Area */}
+            {folderLoading ? (
+              <div className="py-24 flex flex-col items-center justify-center gap-3 text-slate-500 dark:text-zinc-400">
+                <Loader2 className="w-7 h-7 text-red-500 animate-spin" />
+                <span className="text-xs">Loading folder contents...</span>
+              </div>
+            ) : mappedNodes.length === 0 ? (
+              <div className="py-24 flex flex-col items-center justify-center text-center gap-4 text-slate-500 dark:text-zinc-500 border border-dashed border-slate-300 dark:border-white/10 rounded-3xl bg-white/50 dark:bg-zinc-950/30">
+                <FolderOpen className="w-12 h-12 text-slate-400 dark:text-zinc-600" />
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-700 dark:text-zinc-300">
+                    {searchQuery ? "No matching items" : "Folder is empty"}
+                  </h3>
+                  <p className="text-xs mt-1">
+                    {searchQuery
+                      ? "Try clearing your search filter to view all shared files."
+                      : "This shared folder does not contain any items yet."}
+                  </p>
+                </div>
+              </div>
+            ) : viewMode === "grid" ? (
+              <div className="space-y-6">
+                {folderItems.length > 0 && (
+                  <div className="space-y-3">
+                    <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-zinc-400">
+                      <Folder className="w-4 h-4 text-red-500 fill-red-500/20" />
+                      <span>Folders ({folderItems.length})</span>
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 gap-3 sm:gap-4">
+                      {folderItems.map((file) => (
+                        <FileCard
+                          key={file.id}
+                          file={file}
+                          readOnly
+                          onPreview={openPreviewFromCard}
+                          onOpenFolder={handleOpenFolder}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {fileItems.length > 0 && (
+                  <div className="space-y-3">
+                    {folderItems.length > 0 && (
+                      <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-zinc-400 pt-3 border-t border-slate-200 dark:border-white/5">
+                        <FileText className="w-4 h-4 text-blue-500" />
+                        <span>Files ({fileItems.length})</span>
+                      </div>
+                    )}
+                    <div className="grid grid-cols-2 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 gap-3 sm:gap-4">
+                      {fileItems.map((file) => (
+                        <FileCard
+                          key={file.id}
+                          file={file}
+                          readOnly
+                          onPreview={openPreviewFromCard}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="rounded-2xl border border-slate-200 dark:border-white/10 bg-white/85 dark:bg-zinc-950/70 overflow-x-auto shadow-sm backdrop-blur-md">
+                <table className="w-full text-left border-collapse min-w-[500px]">
+                  <thead>
+                    <tr className="border-b border-slate-200 dark:border-white/10 text-[11px] font-semibold text-slate-500 dark:text-zinc-400 uppercase tracking-wider bg-slate-50/70 dark:bg-white/[0.02]">
+                      <th className="py-2.5 px-3 sm:px-4">Name</th>
+                      <th className="py-2.5 px-4 hidden sm:table-cell">Category</th>
+                      <th className="py-2.5 px-3 sm:px-4">Size</th>
+                      <th className="py-2.5 px-4 hidden md:table-cell">Modified</th>
+                      <th className="py-2.5 px-3 sm:px-4 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-white/5">
+                    {folderItems.map((file) => (
+                      <FileTableRow
+                        key={file.id}
+                        file={file}
+                        readOnly
+                        onPreview={openPreviewFromCard}
+                        onOpenFolder={handleOpenFolder}
+                      />
+                    ))}
+                    {fileItems.map((file) => (
+                      <FileTableRow
+                        key={file.id}
+                        file={file}
+                        readOnly
+                        onPreview={openPreviewFromCard}
+                      />
+                    ))}
+                  </tbody>
+                </table>
               </div>
             )}
           </div>
+        ) : (
+          <div className="flex-1 flex items-center justify-center">
+            <div className="w-full max-w-5xl flex items-center justify-center">
+              {node.category === "image" ||
+              node.mime?.startsWith("image/") ||
+              /\.(png|jpe?g|gif|webp|svg|bmp|ico|cur|tiff?|avif|apng|heic|heif)$/i.test(node.name) ? (
+                <div className="w-full rounded-3xl border border-slate-200 dark:border-white/10 bg-white/90 dark:bg-zinc-950/90 backdrop-blur-md overflow-hidden shadow-lg p-2">
+                  <ImageViewer
+                    src={contentUrl}
+                    filename={node.name}
+                    downloadUrl={canDownloadRoot ? downloadUrl : undefined}
+                  />
+                </div>
+              ) : node.category === "video" ? (
+                <div className="w-full flex items-center justify-center">
+                  <VideoPlayer src={contentUrl} filename={node.name} />
+                </div>
+              ) : node.category === "audio" ? (
+                <div className="w-full flex items-center justify-center py-6">
+                  <AudioPlayer
+                    src={contentUrl}
+                    filename={node.name}
+                    sizeFormatted={node.sizeFormatted}
+                  />
+                </div>
+              ) : isPdfFile(node.name, node.mime) ? (
+                <PdfViewer
+                  src={contentUrl}
+                  filename={node.name}
+                  downloadUrl={canDownloadRoot ? downloadUrl : undefined}
+                />
+              ) : node.category === "code" || textContent !== null || isLoadingText ? (
+                <div className="w-full h-[72vh] rounded-3xl border border-slate-200 dark:border-white/10 bg-white/90 dark:bg-zinc-950/90 backdrop-blur-md overflow-hidden shadow-lg p-4 flex flex-col">
+                  <div className="flex items-center justify-between pb-3 mb-2 border-b border-slate-200 dark:border-white/10 text-xs text-slate-500 dark:text-slate-400">
+                    <span className="font-semibold text-slate-700 dark:text-zinc-300">File Content Preview</span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        onClick={handleToggleWrap}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors cursor-pointer ${
+                          isWrapped
+                            ? "bg-red-500/15 text-red-600 dark:text-red-400 border-red-500/30 hover:bg-red-500/25 hover:border-red-500/50"
+                            : "bg-slate-100 dark:bg-white/10 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-white/10 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-500/10 hover:border-red-500/25"
+                        }`}
+                        title={isWrapped ? "Disable word wrap" : "Enable word wrap"}
+                      >
+                        <WrapText className="w-3.5 h-3.5" />
+                        <span>Wrap: {isWrapped ? "On" : "Off"}</span>
+                      </button>
+                      <button
+                        onClick={() => {
+                          if (textContent) {
+                            navigator.clipboard.writeText(textContent);
+                            setCopied(true);
+                            setTimeout(() => setCopied(false), 2000);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-red-500/10 hover:text-red-600 dark:bg-white/10 dark:hover:bg-red-500/10 dark:hover:text-red-400 border border-slate-200 dark:border-white/10 hover:border-red-500/25 text-slate-800 dark:text-white transition-colors cursor-pointer font-medium text-xs"
+                      >
+                        {copied ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+                        {copied ? "Copied" : "Copy Content"}
+                      </button>
+                    </div>
+                  </div>
+                  <pre
+                    className={`flex-1 w-full p-4 rounded-2xl bg-slate-50 dark:bg-black font-mono text-xs text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-white/10 leading-relaxed select-text shadow-inner ${
+                      isWrapped
+                        ? "whitespace-pre-wrap break-words [overflow-wrap:anywhere] overflow-x-hidden overflow-y-auto"
+                        : "whitespace-pre overflow-x-auto overflow-y-auto"
+                    }`}
+                  >
+                    {isLoadingText ? "Loading file content..." : textContent}
+                  </pre>
+                </div>
+              ) : (
+                <div className="w-full max-w-md p-10 text-center rounded-3xl border border-slate-200 dark:border-white/10 bg-white/90 dark:bg-zinc-950/90 backdrop-blur-md shadow-xl space-y-4">
+                  <div className="w-16 h-16 rounded-2xl bg-red-500/10 border border-red-500/20 flex items-center justify-center mx-auto text-red-500">
+                    <File className="w-8 h-8" />
+                  </div>
+                  <div>
+                    <h3 className="text-base font-semibold text-slate-800 dark:text-white">{node.name}</h3>
+                    <p className="text-xs text-slate-500 dark:text-zinc-400 mt-1 font-mono">
+                      {node.sizeFormatted} • Preview not available for this format
+                    </p>
+                  </div>
+                  {canDownloadRoot ? (
+                    <button
+                      onClick={() => downloadFile(downloadUrl, node.name)}
+                      className="mt-2 px-6 py-2.5 rounded-xl bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white text-xs font-semibold shadow-lg shadow-red-500/25 transition-transform hover:scale-105 active:scale-95 cursor-pointer inline-flex items-center gap-2"
+                    >
+                      <Download className="w-4 h-4" />
+                      Download File
+                    </button>
+                  ) : (
+                    <p className="text-xs font-medium text-rose-500 flex items-center justify-center gap-1.5 pt-2">
+                      <ShieldAlert className="w-4 h-4" />
+                      Download restricted by file owner
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
         )}
       </main>
+
+      {/* Preview Modal for files inside folder */}
+      {previewFile && (
+        <FilePreviewModal
+          file={previewFile}
+          itemsList={previewItemsList}
+          onClose={() => setPreviewFile(null)}
+          onNavigate={(item) => setPreviewFile(item)}
+        />
+      )}
     </div>
   );
 }

@@ -11,6 +11,9 @@ interface DeleteConfirmModalProps {
   isFolder: boolean;
   itemCount?: number;
   itemSizeFormatted?: string;
+  isEmptyTrash?: boolean;
+  isBatch?: boolean;
+  isTrashAction?: boolean;
 }
 
 export const DeleteConfirmModal: React.FC<DeleteConfirmModalProps> = ({
@@ -21,6 +24,9 @@ export const DeleteConfirmModal: React.FC<DeleteConfirmModalProps> = ({
   isFolder,
   itemCount,
   itemSizeFormatted,
+  isEmptyTrash = false,
+  isBatch = false,
+  isTrashAction = false,
 }) => {
   const [loading, setLoading] = useState(false);
 
@@ -82,10 +88,20 @@ export const DeleteConfirmModal: React.FC<DeleteConfirmModalProps> = ({
               </div>
               <div>
                 <h3 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white">
-                  Delete {isFolder ? "Folder" : "File"}?
+                  {isEmptyTrash
+                    ? "Empty Trash?"
+                    : isBatch
+                    ? isTrashAction
+                      ? `Move ${itemCount ?? 0} item${itemCount === 1 ? "" : "s"} to Trash?`
+                      : `Permanently Delete ${itemCount ?? 0} item${itemCount === 1 ? "" : "s"}?`
+                    : `Delete ${isFolder ? "Folder" : "File"}?`}
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  This action is permanent and cannot be undone
+                  {isEmptyTrash
+                    ? "All items in trash will be permanently erased"
+                    : isTrashAction
+                    ? "Selected items will be moved to trash and can be restored anytime"
+                    : "This action is permanent and cannot be undone"}
                 </p>
               </div>
             </div>
@@ -103,7 +119,9 @@ export const DeleteConfirmModal: React.FC<DeleteConfirmModalProps> = ({
           <div className="p-3.5 rounded-2xl bg-slate-100/80 dark:bg-black/90 border border-black/[0.06] dark:border-white/[0.1] flex items-center justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
               <div className="p-2 rounded-xl bg-red-500/10 text-red-500 border border-red-500/20 shrink-0">
-                {isFolder ? (
+                {isEmptyTrash ? (
+                  <Trash2 className="w-4 h-4" />
+                ) : isFolder ? (
                   <Folder className="w-4 h-4 fill-red-500/20" />
                 ) : (
                   <File className="w-4 h-4" />
@@ -114,7 +132,11 @@ export const DeleteConfirmModal: React.FC<DeleteConfirmModalProps> = ({
                   {itemName}
                 </p>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono mt-0.5">
-                  {isFolder
+                  {isEmptyTrash
+                    ? `${itemCount ?? 0} item${itemCount === 1 ? "" : "s"} in trash`
+                    : isBatch
+                    ? `${itemCount ?? 0} item${itemCount === 1 ? "" : "s"} selected`
+                    : isFolder
                     ? `${itemCount ?? 0} item${itemCount === 1 ? "" : "s"}`
                     : itemSizeFormatted || "File"}
                 </p>
@@ -122,16 +144,26 @@ export const DeleteConfirmModal: React.FC<DeleteConfirmModalProps> = ({
             </div>
 
             <span className="shrink-0 text-[10px] font-mono font-semibold px-2.5 py-1 rounded-full bg-red-500/10 text-red-600 dark:text-red-400 border border-red-500/20">
-              {isFolder ? "Folder" : "File"}
+              {isEmptyTrash ? "Trash" : isBatch ? "Batch" : isFolder ? "Folder" : "File"}
             </span>
           </div>
 
           {/* Folder Warning Note */}
-          {isFolder && (
+          {isFolder && !isEmptyTrash && !isTrashAction && (
             <div className="flex items-start gap-2.5 p-3 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-700 dark:text-amber-400 text-xs">
               <AlertTriangle className="w-4 h-4 shrink-0 text-amber-500 mt-0.5" />
               <span>
                 All nested files and subfolders inside this folder will also be deleted from Cloudflare R2 storage.
+              </span>
+            </div>
+          )}
+
+          {/* Empty Trash Warning Note */}
+          {isEmptyTrash && (
+            <div className="flex items-start gap-2.5 p-3 rounded-xl bg-red-500/10 border border-red-500/20 text-red-700 dark:text-red-400 text-xs">
+              <AlertTriangle className="w-4 h-4 shrink-0 text-red-500 mt-0.5" />
+              <span>
+                All items in trash will be permanently wiped from Cloudflare R2 cluster storage. This action cannot be reversed.
               </span>
             </div>
           )}
@@ -156,12 +188,12 @@ export const DeleteConfirmModal: React.FC<DeleteConfirmModalProps> = ({
               {loading ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>Deleting...</span>
+                  <span>{isEmptyTrash ? "Emptying Trash..." : isTrashAction ? "Moving to Trash..." : "Deleting..."}</span>
                 </>
               ) : (
                 <>
                   <Trash2 className="w-4 h-4" />
-                  <span>Delete Permanently</span>
+                  <span>{isEmptyTrash ? "Empty Trash" : isTrashAction ? "Move to Trash" : "Delete Permanently"}</span>
                 </>
               )}
             </button>

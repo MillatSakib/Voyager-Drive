@@ -3,7 +3,6 @@ import { z } from "zod";
 import { collections } from "@/lib/db";
 import { hashToken } from "@/lib/crypto/kek";
 import { hashPassword, validatePasswordPolicy } from "@/lib/auth/password";
-import { generateTotp, encryptTotpSecret, verifyTotpToken } from "@/lib/auth/totp";
 import { createSession, setSessionCookie, extractClientIp } from "@/lib/auth/session";
 import { logAudit } from "@/lib/audit";
 import { okResponse, errorResponse, BadRequestError, UnauthorizedError } from "@/lib/http";
@@ -12,9 +11,6 @@ const acceptInviteSchema = z.object({
   token: z.string().min(1),
   name: z.string().min(1).max(100),
   password: z.string().min(12),
-  totpCode: z.string().optional(),
-  totpSecret: z.string().optional(),
-  recoveryCodeHashes: z.array(z.string()).optional(),
 });
 
 export async function POST(req: NextRequest) {
@@ -49,20 +45,6 @@ export async function POST(req: NextRequest) {
 
     const passwordHash = await hashPassword(parsed.password);
 
-    // Optional or Admin/Owner required TOTP
-    let totpPayload: any = undefined;
-    if (parsed.totpSecret && parsed.totpCode) {
-      const v = verifyTotpToken(parsed.totpSecret, parsed.totpCode, 0);
-      if (!v.valid) {
-        throw new BadRequestError("Invalid 2FA verification code");
-      }
-      totpPayload = {
-        secretEnc: encryptTotpSecret(parsed.totpSecret, user._id.toString()),
-        enabledAt: new Date(),
-        lastUsedStep: v.step,
-      };
-    }
-
     await usersCol.updateOne(
       { _id: user._id },
       {
@@ -70,8 +52,7 @@ export async function POST(req: NextRequest) {
           name: parsed.name,
           passwordHash,
           status: "active",
-          totp: totpPayload,
-          recoveryCodeHashes: parsed.recoveryCodeHashes || [],
+          recoveryCodeHashes: [],
           updatedAt: new Date(),
         },
       }
@@ -80,7 +61,7 @@ export async function POST(req: NextRequest) {
     await otpsCol.deleteOne({ _id: otpDoc._id });
 
     // Login user
-    const { token } = await createSession(user, ip, ua, Boolean(totpPayload));
+    const { token } = await createSession(user, ip, ua, false);
     await setSessionCookie(token);
 
     await logAudit({

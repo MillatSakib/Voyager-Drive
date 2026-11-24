@@ -3,6 +3,7 @@ import { z } from "zod";
 import { ObjectId } from "mongodb";
 import { collections } from "@/lib/db";
 import { decryptVault } from "@/lib/crypto/vault";
+import { hashToken } from "@/lib/crypto/kek";
 import {
   decryptTotpSecret,
   verifyTotpToken,
@@ -13,8 +14,15 @@ import {
   setSessionCookie,
   extractClientIp,
 } from "@/lib/auth/session";
+import { checkRateLimit } from "@/lib/auth/ratelimit";
 import { logAudit } from "@/lib/audit";
-import { okResponse, errorResponse, UnauthorizedError, BadRequestError } from "@/lib/http";
+import {
+  okResponse,
+  errorResponse,
+  UnauthorizedError,
+  BadRequestError,
+  TooManyRequestsError,
+} from "@/lib/http";
 
 const totpVerifySchema = z.object({
   challengeToken: z.string().min(1),
@@ -26,29 +34,33 @@ export async function POST(req: NextRequest) {
     const ip = extractClientIp(req);
     const ua = req.headers.get("user-agent");
 
+    const maxIpAttempts = process.env.NODE_ENV === "development" ? 100 : 15;
+    const ipRate = await checkRateLimit(`mfa_ip:${ip}`, maxIpAttempts, 600);
+    if (!ipRate.allowed) {
+      throw new TooManyRequestsError("Too many verification attempts. Please wait.");
+    }
+
     const body = await req.json();
     const { challengeToken, code } = totpVerifySchema.parse(body);
 
     let challengeData: { userId: string; exp: number };
     try {
       const rawEnc = JSON.parse(Buffer.from(challengeToken, "base64url").toString("utf8"));
-      // We first parse userId from raw payload decrypting
-      // Notice AAD was userId, decryptVault needs userId. We can decrypt using the userId passed inside challenge envelope:
-      const buf = decryptVault(rawEnc, "mfa_challenge", rawEnc.aad || "");
+      const aad = typeof rawEnc.aad === "string" ? rawEnc.aad : "";
+      const buf = decryptVault(rawEnc, "mfa_challenge", aad);
       challengeData = JSON.parse(buf.toString("utf8"));
     } catch {
-      // Fallback: challengeToken could be parsed without AAD or with standard envelope
-      try {
-        const rawEnc = JSON.parse(Buffer.from(challengeToken, "base64url").toString("utf8"));
-        const buf = decryptVault(rawEnc, "mfa_challenge");
-        challengeData = JSON.parse(buf.toString("utf8"));
-      } catch {
-        throw new UnauthorizedError("Invalid or expired 2FA challenge");
-      }
+      throw new UnauthorizedError("Invalid or expired 2FA challenge. Please log in again.");
     }
 
     if (!challengeData || Date.now() > challengeData.exp) {
       throw new UnauthorizedError("2FA challenge has expired. Please log in again.");
+    }
+
+    const maxUserAttempts = process.env.NODE_ENV === "development" ? 30 : 10;
+    const userRate = await checkRateLimit(`mfa_user:${challengeData.userId}`, maxUserAttempts, 600);
+    if (!userRate.allowed) {
+      throw new TooManyRequestsError("Too many verification attempts. Please sign in again later.");
     }
 
     const usersCol = await collections.users();
@@ -57,25 +69,52 @@ export async function POST(req: NextRequest) {
       throw new UnauthorizedError("User not found or disabled");
     }
 
-    if (!user.totp) {
-      throw new BadRequestError("2FA is not enrolled for this user");
+    const isMfaRequired = Boolean(user.role === "owner" || user.role === "admin" || user.totp);
+    if (!isMfaRequired) {
+      throw new BadRequestError("2FA is not required for this user");
     }
 
     const cleanCode = code.trim().replace(/\s+/g, "");
     let isCodeValid = false;
-    let nextStep = user.totp.lastUsedStep;
+    let nextStep = user.totp ? user.totp.lastUsedStep : 0;
 
-    // 1. Try 6-digit TOTP
-    if (/^\d{6}$/.test(cleanCode)) {
-      const secretBase32 = decryptTotpSecret(user.totp.secretEnc, user._id.toString());
-      const verification = verifyTotpToken(secretBase32, cleanCode, user.totp.lastUsedStep);
-      if (verification.valid) {
-        isCodeValid = true;
-        nextStep = verification.step;
+    // 1. Try 6-digit TOTP (Google Authenticator)
+    if (/^\d{6}$/.test(cleanCode) && user.totp) {
+      try {
+        const secretBase32 = decryptTotpSecret(user.totp.secretEnc, user._id.toString());
+        const verification = verifyTotpToken(secretBase32, cleanCode, user.totp.lastUsedStep);
+        if (verification.valid) {
+          isCodeValid = true;
+          nextStep = verification.step;
+        }
+      } catch {}
+    }
+
+    // 2. Try 6-digit Email OTP (enforce attempt limit)
+    const otpsCol = await collections.otps();
+    if (!isCodeValid && /^\d{6}$/.test(cleanCode)) {
+      const codeHash = hashToken(cleanCode);
+      const otpDoc = await otpsCol.findOne({
+        userId: user._id,
+        purpose: "login_mfa",
+        expiresAt: { $gt: new Date() },
+      });
+      if (otpDoc && (otpDoc.attempts || 0) < 5) {
+        if (otpDoc.codeHash === codeHash) {
+          isCodeValid = true;
+          await otpsCol.deleteOne({ _id: otpDoc._id });
+        } else {
+          const nextAttempts = (otpDoc.attempts || 0) + 1;
+          if (nextAttempts >= 5) {
+            await otpsCol.deleteOne({ _id: otpDoc._id });
+          } else {
+            await otpsCol.updateOne({ _id: otpDoc._id }, { $inc: { attempts: 1 } });
+          }
+        }
       }
     }
 
-    // 2. Try single-use Recovery Code
+    // 3. Try single-use Recovery Code
     if (!isCodeValid && user.recoveryCodeHashes && user.recoveryCodeHashes.length > 0) {
       const recRes = verifyRecoveryCode(cleanCode, user.recoveryCodeHashes);
       if (recRes.valid) {
@@ -97,11 +136,13 @@ export async function POST(req: NextRequest) {
       throw new UnauthorizedError("Invalid verification code");
     }
 
-    // Update lastUsedStep for anti-replay
-    await usersCol.updateOne(
-      { _id: user._id },
-      { $set: { "totp.lastUsedStep": nextStep } }
-    );
+    // Update lastUsedStep for anti-replay if TOTP is configured
+    if (user.totp && nextStep !== undefined) {
+      await usersCol.updateOne(
+        { _id: user._id },
+        { $set: { "totp.lastUsedStep": nextStep } }
+      );
+    }
 
     // Create authenticated session with MFA verified
     const { token } = await createSession(user, ip, ua, true);

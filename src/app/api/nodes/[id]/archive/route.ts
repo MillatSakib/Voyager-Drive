@@ -1,11 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import { validateSession } from "@/lib/auth/session";
 import { authorize } from "@/lib/authz";
-import { getNodeById } from "@/lib/nodes/repo";
+import { getNodeById, isNodeDownloadRestrictedEffective } from "@/lib/nodes/repo";
 import { createZipStream } from "@/lib/stream/archive";
 import { Readable } from "stream";
 import { logAudit } from "@/lib/audit";
-import { errorResponse, UnauthorizedError, NotFoundError } from "@/lib/http";
+import { errorResponse, UnauthorizedError, NotFoundError, ForbiddenError } from "@/lib/http";
 
 export async function GET(
   req: NextRequest,
@@ -26,6 +26,10 @@ export async function GET(
       "download",
       node
     );
+
+    if (await isNodeDownloadRestrictedEffective(node)) {
+      throw new ForbiddenError("Download is restricted for this item");
+    }
 
     const zipNodeStream = await createZipStream(node);
     const webStream = Readable.toWeb(zipNodeStream) as ReadableStream<Uint8Array>;

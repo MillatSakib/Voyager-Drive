@@ -20,50 +20,6 @@
   --card-border: rgba(255, 255, 255, 0.08);
 }
 
-/* Radial Wave Theme Transition (identical to redesign-two-eta.vercel.app) */
-::view-transition-old(root) {
-  z-index: 1 !important;
-  mix-blend-mode: normal !important;
-  animation: none !important;
-}
-
-::view-transition-new(root) {
-  clip-path: circle(0px at var(--theme-x, 90vw) var(--theme-y, 40px));
-  z-index: 99999 !important;
-  mix-blend-mode: normal !important;
-  animation: 0.5s cubic-bezier(0.2, 0.8, 0.2, 1) forwards theme-radial-reveal !important;
-}
-
-@keyframes theme-radial-reveal {
-  0% {
-    clip-path: circle(0px at var(--theme-x, 90vw) var(--theme-y, 40px));
-  }
-  to {
-    clip-path: circle(var(--theme-r, 150vmax) at var(--theme-x, 90vw) var(--theme-y, 40px));
-  }
-}
-
-.theme-fallback-ripple {
-  display: none;
-}
-
-html.theme-fallback-transitioning .theme-fallback-ripple {
-  will-change: transform, opacity;
-  animation: 0.5s cubic-bezier(0.2, 0.8, 0.2, 1) forwards theme-radial-grow;
-  display: block;
-}
-
-@keyframes theme-radial-grow {
-  0% {
-    opacity: 0.9;
-    transform: translate(-50%, -50%) scale(0);
-  }
-  to {
-    opacity: 1;
-    transform: translate(-50%, -50%) scale(1);
-  }
-}
-
 body {
   background-color: var(--background);
   color: var(--foreground);

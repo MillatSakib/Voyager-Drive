@@ -2,8 +2,8 @@ import type { MetadataRoute } from "next";
 
 export default function manifest(): MetadataRoute.Manifest {
   return {
-    name: "Seyam Cloud Drive",
-    short_name: "Drive",
+    name: "VoyagerDrive",
+    short_name: "VoyagerDrive",
     description: "Ultra-fast, private, and secure personal cloud storage drive",
     start_url: "/",
     id: "/",

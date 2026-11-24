@@ -1,6 +1,8 @@
 import { NextRequest } from "next/server";
-import { getValidShareByToken, validateShareSession } from "@/lib/shares/repo";
+import { getValidShareByToken, validateShareSession, createShareSession } from "@/lib/shares/repo";
 import { validateSession } from "@/lib/auth/session";
+import { isNodeDownloadRestrictedEffective } from "@/lib/nodes/repo";
+import { collections } from "@/lib/db";
 import { okResponse, errorResponse } from "@/lib/http";
 import { formatBytes } from "@/lib/utils";
 
@@ -22,20 +24,40 @@ export async function POST(
 
     // Check existing share session
     const shareSession = await validateShareSession(share._id);
-    const isUnlocked = Boolean(isOwner || isInvitedUser || shareSession);
+    const isPublicNoAuth = !share.passwordHash && !share.requireOtp;
+    const isUnlocked = Boolean(isPublicNoAuth || isOwner || isInvitedUser || shareSession);
+
+    // If unlocked and no share session cookie exists yet, create one
+    if (isUnlocked && !shareSession) {
+      await createShareSession(share._id, isInvitedUser && loggedInAuth ? loggedInAuth.user.email : undefined).catch(() => {});
+    }
+
+    if (loggedInAuth && !isOwner) {
+      const sharesCol = await collections.shares();
+      await sharesCol.updateOne(
+        { _id: share._id },
+        { $addToSet: { accessedUserIds: loggedInAuth.user._id } }
+      ).catch(() => {});
+    }
 
     const requiresPassword = Boolean(share.passwordHash && !isUnlocked);
     const requiresOtp = Boolean(share.requireOtp && !isUnlocked && !isInvitedUser);
+
+    const nodeRestricted = await isNodeDownloadRestrictedEffective(node);
+    const effectiveShareAllowDownload =
+      node.type === "file"
+        ? Boolean(share.allowDownload) && !nodeRestricted
+        : Boolean(share.allowDownload) && !nodeRestricted;
 
     return okResponse({
       share: {
         id: share._id.toString(),
         kind: share.kind,
         role: share.role,
-        allowDownload: share.allowDownload,
+        allowDownload: effectiveShareAllowDownload,
         requiresPassword,
         requiresOtp,
-        invitedEmail: share.email ? `${share.email.slice(0, 3)}***@${share.email.split("@")[1]}` : undefined,
+        invitedEmail: share.email && isUnlocked ? share.email : undefined,
         isUnlocked,
       },
       node: {
@@ -46,6 +68,7 @@ export async function POST(
         sizeFormatted: node.type === "folder" ? "" : formatBytes(node.size),
         mime: node.mime,
         category: node.category,
+        downloadRestricted: nodeRestricted,
       },
     });
   } catch (err) {

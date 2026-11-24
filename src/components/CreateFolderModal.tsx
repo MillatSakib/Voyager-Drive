@@ -67,8 +67,8 @@ export const CreateFolderModal: React.FC<CreateFolderModalProps> = ({
   };
 
   const displayLocation = currentFolderPath
-    ? `Seyam Drive / ${currentFolderPath.replace(/\/+$/, "")}`
-    : "Seyam Drive (Root)";
+    ? `VoyagerDrive / ${currentFolderPath.replace(/\/+$/, "")}`
+    : "VoyagerDrive (Root)";
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-md animate-in fade-in duration-200">

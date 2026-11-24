@@ -49,7 +49,8 @@ export async function checkRateLimit(
 
 export async function recordFailedLogin(user: UserDoc | null, ip: string): Promise<{ locked: boolean; lockedUntil?: Date }> {
   // IP-level rate limit
-  await checkRateLimit(`login_ip:${ip}`, 10, 600); // 10 per 10 min
+  const maxIpAttempts = process.env.NODE_ENV === "development" ? 100 : 10;
+  await checkRateLimit(`login_ip:${ip}`, maxIpAttempts, 600);
 
   if (!user) {
     return { locked: false };
@@ -58,9 +59,10 @@ export async function recordFailedLogin(user: UserDoc | null, ip: string): Promi
   const usersCol = await collections.users();
   const newFailCount = (user.failedLogins || 0) + 1;
 
-  if (newFailCount >= 5) {
-    // Lock for 15 minutes exponential (15m * 2^(newFailCount - 5))
-    const lockMinutes = 15 * Math.pow(2, Math.min(newFailCount - 5, 4));
+  const maxFails = process.env.NODE_ENV === "development" ? 20 : 5;
+  if (newFailCount >= maxFails) {
+    // Lock for 15 minutes exponential (15m * 2^(newFailCount - maxFails))
+    const lockMinutes = 15 * Math.pow(2, Math.min(newFailCount - maxFails, 4));
     const lockedUntil = new Date(Date.now() + lockMinutes * 60 * 1000);
 
     await usersCol.updateOne(

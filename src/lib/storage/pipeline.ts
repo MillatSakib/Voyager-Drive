@@ -5,10 +5,16 @@ import { collections, NodeDoc, UploadDoc, ChunkDoc, ChunkCopy } from "../db";
 import { env } from "../env";
 import { generateDek, wrapDek, unwrapDek } from "../crypto/dek";
 import { encryptChunk } from "../crypto/chunkcrypt";
-import { reserveChunkStorage, commitChunkStorage, releaseChunkStorage } from "./allocator";
+import {
+  reserveChunkStorage,
+  commitChunkStorage,
+  releaseChunkStorage,
+  freeCommittedChunkStorage,
+  ReservedAllocation,
+} from "./allocator";
 import { getChunkStore } from "./index";
 import { sanitizeNodeName, generateUniqueSuffix } from "../nodes/names";
-import { getFileCategory } from "../utils";
+import { getFileCategory, getMimeTypeFromFilename } from "../utils";
 import {
   BadRequestError,
   NotFoundError,
@@ -43,8 +49,37 @@ export async function initUpload(params: InitUploadParams): Promise<InitUploadRe
   const copiesNeeded = params.protection === "replicated" ? 2 : env.DEFAULT_REPLICATION;
   const totalRequiredBytes = params.size * copiesNeeded;
 
-  // Pre-check capacity across active buckets
-  const activeBuckets = await bucketsCol.find({ status: "active" }).toArray();
+  // Pre-check capacity across active buckets for this owner
+  const usersCol = await collections.users();
+  const user = await usersCol.findOne({ _id: params.ownerId });
+  const isSystemAdmin = user && (user.role === "owner" || user.role === "admin");
+
+  const bucketQuery: any = {
+    status: "active",
+    ...(isSystemAdmin
+      ? {
+          $or: [
+            { ownerId: params.ownerId },
+            { ownerId: { $exists: false } },
+            { ownerId: null },
+          ],
+        }
+      : { ownerId: params.ownerId }),
+  };
+
+  let activeBuckets = await bucketsCol.find(bucketQuery).toArray();
+  if (activeBuckets.length === 0 && !isSystemAdmin) {
+    activeBuckets = await bucketsCol
+      .find({ status: "active", $or: [{ ownerId: { $exists: false } }, { ownerId: null }] })
+      .toArray();
+  }
+
+  if (activeBuckets.length === 0) {
+    throw new InsufficientCapacityError(
+      "No active Cloudflare R2 storage buckets connected to your account. Please add a bucket first."
+    );
+  }
+
   const totalFreeSpace = activeBuckets.reduce(
     (acc, b) => acc + Math.max(0, b.capacityBytes - (b.usedBytes + b.reservedBytes)),
     0
@@ -93,8 +128,10 @@ export async function initUpload(params: InitUploadParams): Promise<InitUploadRe
     ancestors,
     status: "uploading",
     size: params.size,
-    mime: params.mime || "application/octet-stream",
-    category: getFileCategory(uniqueName, params.mime),
+    mime: params.mime && params.mime !== "application/octet-stream"
+      ? params.mime
+      : getMimeTypeFromFilename(uniqueName, params.mime),
+    category: getFileCategory(uniqueName, params.mime && params.mime !== "application/octet-stream" ? params.mime : getMimeTypeFromFilename(uniqueName, params.mime)),
     crypto: {
       alg: "AES-256-GCM-CHUNKED-v1",
       kekVersion: wrappedDek.kekVersion,
@@ -187,6 +224,19 @@ export async function writeChunk(
             },
           }
         );
+      } else if (!node.mime || node.mime === "application/octet-stream") {
+        const inferred = getMimeTypeFromFilename(node.name);
+        if (inferred !== "application/octet-stream") {
+          await nodesCol.updateOne(
+            { _id: node._id },
+            {
+              $set: {
+                mime: inferred,
+                category: getFileCategory(node.name, inferred),
+              },
+            }
+          );
+        }
       }
     } catch {}
   }
@@ -213,36 +263,56 @@ export async function writeChunk(
 
   const cipherSize = storedBuffer.length;
 
-  // Reserve space in an active bucket
-  const reservation = await reserveChunkStorage(cipherSize, {
-    fileId: node._id.toString(),
-    chunkIndex: index,
-    totalChunks: upload.totalChunks,
-    role: "primary",
-  });
-
-  const objectKey = `v1/${crypto.randomBytes(16).toString("hex")}`;
+  // Reserve space in an active bucket with automatic cross-bucket fallback
+  const excludedBucketIds: string[] = [];
+  let reservation: ReservedAllocation | null = null;
+  let objectKey = "";
   const store = getChunkStore();
-
   const sha256B64 = Buffer.from(sha256Hex, "hex").toString("base64");
+  let putSuccess = false;
+  let lastError: any = null;
 
-  try {
-    await store.put(
-      {
-        _id: reservation.bucket._id.toString(),
-        cloudAccountId: reservation.bucket.cloudAccountId,
-        bucketName: reservation.bucket.bucketName,
-        endpoint: reservation.bucket.endpoint,
-        credsEnc: reservation.bucket.credsEnc,
-      },
-      objectKey,
-      storedBuffer,
-      sha256B64
-    );
-  } catch (err) {
-    // Release reservation on failure
-    await releaseChunkStorage(reservation.bucket._id, cipherSize, reservation.slot);
-    throw err;
+  while (!putSuccess) {
+    try {
+      reservation = await reserveChunkStorage(cipherSize, {
+        ownerId: upload.userId,
+        fileId: node._id.toString(),
+        chunkIndex: index,
+        totalChunks: upload.totalChunks,
+        role: "primary",
+        excludeBucketIds: excludedBucketIds,
+      });
+    } catch (allocErr) {
+      throw lastError || allocErr;
+    }
+
+    objectKey = `v1/${crypto.randomBytes(16).toString("hex")}`;
+
+    try {
+      await store.put(
+        {
+          _id: reservation.bucket._id.toString(),
+          cloudAccountId: reservation.bucket.cloudAccountId,
+          bucketName: reservation.bucket.bucketName,
+          endpoint: reservation.bucket.endpoint,
+          credsEnc: reservation.bucket.credsEnc,
+        },
+        objectKey,
+        storedBuffer,
+        sha256B64
+      );
+      putSuccess = true;
+    } catch (err) {
+      lastError = err;
+      // Release reservation on failure
+      await releaseChunkStorage(reservation.bucket._id, cipherSize, reservation.slot);
+      // Exclude this failed bucket and fallback to other available buckets
+      excludedBucketIds.push(reservation.bucket._id.toString());
+    }
+  }
+
+  if (!reservation) {
+    throw lastError || new Error("Failed to store chunk across all available buckets");
   }
 
   // Commit space accounting
@@ -259,22 +329,26 @@ export async function writeChunk(
   };
 
   const chunksCol = await collections.chunks();
-  const chunkDoc: ChunkDoc = {
-    _id: new ObjectId(),
-    fileId: node._id,
-    kind: "data",
-    index,
-    plainSize: chunkBuffer.length,
-    cipherSize,
-    nonce,
-    copies: [copy],
-    createdAt: new Date(),
-  };
+  const chunkId = new ObjectId();
 
-  // Upsert chunk document
+  // Upsert chunk document without modifying immutable _id if already exists
   await chunksCol.updateOne(
     { fileId: node._id, kind: "data", index },
-    { $set: chunkDoc },
+    {
+      $set: {
+        fileId: node._id,
+        kind: "data",
+        index,
+        plainSize: chunkBuffer.length,
+        cipherSize,
+        nonce,
+        copies: [copy],
+      },
+      $setOnInsert: {
+        _id: chunkId,
+        createdAt: new Date(),
+      },
+    },
     { upsert: true }
   );
 
@@ -377,7 +451,7 @@ export async function abortUpload(uploadIdStr: string, userId: ObjectId): Promis
             copy.objectKey
           );
         } catch {}
-        await releaseChunkStorage(bucket._id, chunk.cipherSize, copy.slot);
+        await freeCommittedChunkStorage(bucket._id, chunk.cipherSize, copy.slot);
       }
     }
   }

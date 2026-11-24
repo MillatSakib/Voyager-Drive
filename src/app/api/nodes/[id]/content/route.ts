@@ -1,12 +1,18 @@
 import { NextRequest, NextResponse } from "next/server";
 import { ObjectId } from "mongodb";
+import { collections } from "@/lib/db";
 import { validateSession } from "@/lib/auth/session";
 import { authorize } from "@/lib/authz";
-import { getNodeById } from "@/lib/nodes/repo";
+import {
+  getNodeById,
+  isNodeDownloadRestrictedEffective,
+  resolveShareNodeDownloadAllowed,
+} from "@/lib/nodes/repo";
 import { parseRange } from "@/lib/stream/range";
 import { createContentStream } from "@/lib/stream/engine";
 import { logAudit } from "@/lib/audit";
-import { errorResponse, UnauthorizedError, NotFoundError } from "@/lib/http";
+import { errorResponse, UnauthorizedError, NotFoundError, ForbiddenError } from "@/lib/http";
+import { getMimeTypeFromFilename, escapeRegex } from "@/lib/utils";
 
 const INLINE_ALLOWED_MIMES = new Set([
   "image/png",
@@ -14,6 +20,15 @@ const INLINE_ALLOWED_MIMES = new Set([
   "image/gif",
   "image/webp",
   "image/avif",
+  "image/svg+xml",
+  "image/bmp",
+  "image/x-icon",
+  "image/vnd.microsoft.icon",
+  "image/ico",
+  "image/tiff",
+  "image/apng",
+  "image/heic",
+  "image/heif",
   "video/mp4",
   "video/webm",
   "audio/mpeg",
@@ -68,27 +83,73 @@ async function handleFileServing(
     const url = new URL(req.url);
     const dispositionParam = url.searchParams.get("disposition") || "inline";
 
-    authorize(
-      { type: "user", id: auth.user._id, role: auth.user.role, email: auth.user.email },
-      dispositionParam === "attachment" ? "download" : "view",
-      node
-    );
+    let isAuthorizedViaShare = false;
+    let shareAllowDownload = true;
+
+    try {
+      authorize(
+        { type: "user", id: auth.user._id, role: auth.user.role, email: auth.user.email },
+        dispositionParam === "attachment" ? "download" : "view",
+        node
+      );
+    } catch (e) {
+      // Check if user has an active share on this file or an ancestor
+      const sharesCol = await collections.shares();
+      const emailLower = auth.user.email.toLowerCase();
+      const nodeIdsToCheck = [node._id, ...node.ancestors];
+      const validShare = await sharesCol.findOne({
+        nodeId: { $in: nodeIdsToCheck },
+        revokedAt: null,
+        $or: [
+          { email: emailLower },
+          { email: { $regex: new RegExp(`^${escapeRegex(emailLower)}$`, "i") } },
+          { accessedUserIds: auth.user._id },
+        ],
+      });
+      if (validShare) {
+        isAuthorizedViaShare = true;
+        const { allowed } = await resolveShareNodeDownloadAllowed(node, validShare);
+        shareAllowDownload = allowed;
+      } else {
+        throw e;
+      }
+    }
 
     // MIME safety check
-    let effectiveMime = node.mime || "application/octet-stream";
+    let effectiveMime = node.mime;
+    if (!effectiveMime || effectiveMime === "application/octet-stream") {
+      effectiveMime = getMimeTypeFromFilename(node.name, node.mime);
+    }
     let effectiveDisposition: "inline" | "attachment" = "inline";
+    const isAllowedInline = INLINE_ALLOWED_MIMES.has(effectiveMime) || effectiveMime.startsWith("image/");
 
-    if (dispositionParam === "attachment" || !INLINE_ALLOWED_MIMES.has(effectiveMime)) {
+    if (dispositionParam === "attachment" || !isAllowedInline) {
       effectiveDisposition = "attachment";
-      if (!INLINE_ALLOWED_MIMES.has(effectiveMime)) {
+      if (!isAllowedInline) {
         effectiveMime = "application/octet-stream";
       }
     }
 
-    // Never render SVG or HTML inline in app origin
-    if (node.name.toLowerCase().endsWith(".svg") || node.name.toLowerCase().endsWith(".html") || effectiveMime === "image/svg+xml" || effectiveMime === "text/html") {
+    // Never render HTML or executable web scripts inline in app origin to prevent XSS
+    if (
+      node.name.toLowerCase().endsWith(".html") ||
+      node.name.toLowerCase().endsWith(".htm") ||
+      node.name.toLowerCase().endsWith(".xhtml") ||
+      effectiveMime === "text/html" ||
+      effectiveMime === "application/xhtml+xml"
+    ) {
       effectiveDisposition = "attachment";
       effectiveMime = "application/octet-stream";
+    }
+
+    if (dispositionParam === "attachment" || effectiveDisposition === "attachment") {
+      if (isAuthorizedViaShare) {
+        if (!shareAllowDownload) {
+          throw new ForbiddenError("Download not permitted for this shared file");
+        }
+      } else if (await isNodeDownloadRestrictedEffective(node)) {
+        throw new ForbiddenError("Download is restricted for this item");
+      }
     }
 
     const headers = new Headers();
@@ -98,8 +159,15 @@ async function handleFileServing(
     headers.set("Cache-Control", "private, no-store");
     headers.set("Accept-Ranges", "bytes");
 
-    // Safe sandbox CSP (PDF viewer in Chrome requires disabling sandbox)
-    if (effectiveMime !== "application/pdf") {
+    // Safe sandbox CSP (SVG and other media sandboxed; PDF viewer requires frame-ancestors 'self')
+    if (effectiveMime === "image/svg+xml") {
+      headers.set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline' data:; img-src data:; sandbox");
+    } else if (effectiveMime === "application/pdf") {
+      headers.set(
+        "Content-Security-Policy",
+        "default-src 'self' blob: data:; object-src 'self' blob: data:; frame-src 'self' blob: data:; frame-ancestors 'self';"
+      );
+    } else {
       headers.set("Content-Security-Policy", "sandbox; default-src 'none'");
     }
 

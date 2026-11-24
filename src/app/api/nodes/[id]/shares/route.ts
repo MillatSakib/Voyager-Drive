@@ -1,7 +1,10 @@
+import crypto from "crypto";
 import { NextRequest } from "next/server";
 import { z } from "zod";
 import { ObjectId } from "mongodb";
 import { collections } from "@/lib/db";
+import { hashToken } from "@/lib/crypto/kek";
+import { env } from "@/lib/env";
 import { validateSession } from "@/lib/auth/session";
 import { getNodeById } from "@/lib/nodes/repo";
 import { createShare } from "@/lib/shares/repo";
@@ -26,12 +29,26 @@ export async function GET(
     const sharesCol = await collections.shares();
     const shares = await sharesCol
       .find({ nodeId, revokedAt: null })
-      .project({ tokenHash: 0, passwordHash: 0 })
+      .project({ passwordHash: 0 })
       .toArray();
+
+    // Auto-repair any shares that don't have plaintext token stored yet
+    for (const s of shares) {
+      if (!s.token) {
+        s.token = crypto.randomBytes(32).toString("base64url");
+        s.tokenHash = hashToken(s.token);
+        await sharesCol.updateOne(
+          { _id: s._id },
+          { $set: { token: s.token, tokenHash: s.tokenHash } }
+        );
+      }
+    }
 
     const formatted = shares.map((s) => ({
       id: s._id.toString(),
       kind: s.kind,
+      token: s.token,
+      shareUrl: s.token ? `${env.APP_URL}/s/${s.token}` : undefined,
       email: s.email,
       role: s.role,
       allowDownload: s.allowDownload,

@@ -50,39 +50,39 @@ export default function ResetPasswordPage() {
   };
 
   return (
-    <div className="min-h-screen bg-black text-white flex items-center justify-center p-4 font-sans select-none">
-      <div className="w-full max-w-md p-8 sm:p-9 rounded-3xl bg-zinc-950 border border-white/10 shadow-2xl space-y-6">
+    <div className="min-h-screen bg-slate-50 dark:bg-black text-slate-900 dark:text-white flex items-center justify-center p-4 font-sans select-none">
+      <div className="w-full max-w-md p-8 sm:p-9 rounded-3xl bg-white dark:bg-zinc-950 border border-slate-200 dark:border-white/10 shadow-xl space-y-6">
         {!success ? (
           <form onSubmit={handleSubmit} className="space-y-6">
             <div className="text-center space-y-2">
               <div className="w-12 h-12 mx-auto rounded-2xl bg-gradient-to-tr from-red-600 to-rose-600 flex items-center justify-center text-white shadow-lg shadow-red-600/30">
                 <KeyRound className="w-6 h-6" />
               </div>
-              <h1 className="text-xl font-bold">Reset Your Password</h1>
-              <p className="text-xs text-zinc-400">Choose a new, secure password (&ge;12 chars)</p>
+              <h1 className="text-xl font-bold text-slate-900 dark:text-white">Reset Your Password</h1>
+              <p className="text-xs text-slate-500 dark:text-zinc-400">Choose a new, secure password (&ge;12 chars)</p>
             </div>
 
             {error && (
-              <div className="p-3 bg-red-500/10 border border-red-500/20 text-red-400 text-xs rounded-xl text-center">
+              <div className="p-3 bg-red-500/10 border border-red-500/20 text-red-500 text-xs rounded-xl text-center font-medium">
                 {error}
               </div>
             )}
 
             <div className="space-y-4">
               <div>
-                <label className="text-xs font-semibold text-zinc-400 block mb-1">New Password</label>
+                <label className="text-xs font-semibold text-slate-600 dark:text-zinc-400 block mb-1">New Password</label>
                 <input
                   type="password"
                   required
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="At least 12 characters"
-                  className="w-full px-3.5 py-2.5 bg-black border border-white/10 rounded-xl text-xs text-white focus:outline-none focus:border-red-500"
+                  className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-black border border-slate-200 dark:border-white/10 rounded-xl text-xs text-slate-900 dark:text-white focus:outline-none focus:border-red-500 shadow-inner"
                 />
               </div>
 
               <div>
-                <label className="text-xs font-semibold text-zinc-400 block mb-1">
+                <label className="text-xs font-semibold text-slate-600 dark:text-zinc-400 block mb-1">
                   Confirm Password
                 </label>
                 <input
@@ -91,7 +91,7 @@ export default function ResetPasswordPage() {
                   value={confirmPassword}
                   onChange={(e) => setConfirmPassword(e.target.value)}
                   placeholder="Re-enter password"
-                  className="w-full px-3.5 py-2.5 bg-black border border-white/10 rounded-xl text-xs text-white focus:outline-none focus:border-red-500"
+                  className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-black border border-slate-200 dark:border-white/10 rounded-xl text-xs text-slate-900 dark:text-white focus:outline-none focus:border-red-500 shadow-inner"
                 />
               </div>
             </div>
@@ -99,23 +99,23 @@ export default function ResetPasswordPage() {
             <button
               type="submit"
               disabled={loading}
-              className="w-full py-3 bg-red-600 hover:bg-red-500 text-white rounded-xl text-xs font-semibold shadow-lg shadow-red-600/30 transition-all hover:scale-[1.02] disabled:opacity-50"
+              className="w-full py-3 bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white rounded-xl text-xs font-semibold shadow-lg shadow-red-600/30 transition-all hover:scale-[1.02] disabled:opacity-50 cursor-pointer"
             >
               {loading ? "Updating Password..." : "Update Password"}
             </button>
           </form>
         ) : (
           <div className="text-center space-y-4">
-            <div className="w-12 h-12 mx-auto rounded-full bg-emerald-500/10 text-emerald-400 flex items-center justify-center">
+            <div className="w-12 h-12 mx-auto rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center">
               <CheckCircle2 className="w-6 h-6" />
             </div>
-            <h2 className="text-lg font-bold">Password Reset Successful</h2>
-            <p className="text-xs text-zinc-400">
+            <h2 className="text-lg font-bold text-slate-900 dark:text-white">Password Reset Successful</h2>
+            <p className="text-xs text-slate-500 dark:text-zinc-400">
               Your password has been updated and all previous sessions revoked.
             </p>
             <button
               onClick={() => router.push("/")}
-              className="w-full py-3 bg-red-600 hover:bg-red-500 text-white rounded-xl text-xs font-semibold shadow-lg shadow-red-600/30 inline-flex items-center justify-center gap-2 mt-4"
+              className="w-full py-3 bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white rounded-xl text-xs font-semibold shadow-lg shadow-red-600/30 inline-flex items-center justify-center gap-2 mt-4 cursor-pointer"
             >
               <span>Back to Login</span>
               <ArrowRight className="w-4 h-4" />

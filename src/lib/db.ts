@@ -17,6 +17,12 @@ export interface UserDoc {
   failedLogins: number;
   lockedUntil?: Date | null;
   quotaBytes?: number;
+  preferences?: {
+    volume?: number;
+    isMuted?: boolean;
+    textWrap?: boolean;
+    theme?: string;
+  };
   createdAt: Date;
   updatedAt?: Date;
 }
@@ -46,6 +52,7 @@ export interface NodeDoc {
   size: number;
   mime: string;
   category: "folder" | "image" | "video" | "audio" | "document" | "archive" | "code" | "other";
+  downloadRestricted?: boolean;
   crypto?: {
     alg: string;
     kekVersion: number;
@@ -85,6 +92,7 @@ export interface ChunkDoc {
 
 export interface BucketDoc {
   _id: ObjectId;
+  ownerId?: ObjectId | null;
   label: string;
   cloudAccountId: string;
   cloudAccountAlias: string;
@@ -119,6 +127,7 @@ export interface ShareDoc {
   ownerId: ObjectId;
   kind: "public" | "email";
   tokenHash: string;
+  token?: string;
   email?: string;
   role: "viewer" | "editor";
   allowDownload: boolean;
@@ -129,6 +138,7 @@ export interface ShareDoc {
   maxDownloads?: number | null;
   viewCount: number;
   downloadCount: number;
+  accessedUserIds?: ObjectId[];
   revokedAt?: Date | null;
   createdAt: Date;
   lastAccessAt?: Date | null;
@@ -144,12 +154,14 @@ export interface ShareSessionDoc {
 
 export interface OtpDoc {
   _id: ObjectId;
-  purpose: "share_access" | "password_reset" | "invite";
+  purpose: "share_access" | "password_reset" | "invite" | "login_mfa";
+  userId?: ObjectId;
   shareId?: ObjectId;
   email: string;
   codeHash: string;
   attempts: number;
   expiresAt: Date;
+  createdAt?: Date;
 }
 
 export interface StarDoc {

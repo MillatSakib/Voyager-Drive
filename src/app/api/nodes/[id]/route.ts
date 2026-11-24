@@ -3,7 +3,14 @@ import { z } from "zod";
 import { ObjectId } from "mongodb";
 import { validateSession } from "@/lib/auth/session";
 import { authorize } from "@/lib/authz";
-import { getNodeById, renameNode, moveNode } from "@/lib/nodes/repo";
+import {
+  getNodeById,
+  renameNode,
+  moveNode,
+  hardDeleteNode,
+  isNodeDownloadRestrictedEffective,
+  setNodeDownloadRestricted,
+} from "@/lib/nodes/repo";
 import { collections } from "@/lib/db";
 import { logAudit } from "@/lib/audit";
 import { okResponse, errorResponse, UnauthorizedError, NotFoundError } from "@/lib/http";
@@ -27,8 +34,44 @@ export async function GET(
       node
     );
 
+    const isOwner = node.ownerId.equals(auth.user._id);
+    let canEdit = isOwner;
+    if (!isOwner) {
+      const sharesCol = await collections.shares();
+      const userEmail = auth.user.email.toLowerCase();
+      const editShare = await sharesCol.findOne({
+        nodeId: { $in: [node._id, ...(node.ancestors || [])] },
+        revokedAt: null,
+        role: "editor",
+        $or: [
+          { email: userEmail },
+          { accessedUserIds: auth.user._id },
+        ],
+      });
+      if (editShare) canEdit = true;
+    }
+
     const starsCol = await collections.stars();
     const star = await starsCol.findOne({ userId: auth.user._id, nodeId: node._id });
+
+    const nodesCol = await collections.nodes();
+    const breadcrumbs: Array<{ id: string | null; name: string }> = [{ id: null, name: "Home" }];
+    if (node.ancestors && node.ancestors.length > 0) {
+      const ancestorDocs = await nodesCol
+        .find({ _id: { $in: node.ancestors } })
+        .project({ _id: 1, name: 1 })
+        .toArray();
+      const ancestorMap = new Map(ancestorDocs.map((a) => [a._id.toString(), a.name]));
+      for (const aId of node.ancestors) {
+        breadcrumbs.push({
+          id: aId.toString(),
+          name: ancestorMap.get(aId.toString()) || "Folder",
+        });
+      }
+    }
+    if (node.type === "folder") {
+      breadcrumbs.push({ id: node._id.toString(), name: node.name });
+    }
 
     return okResponse({
       node: {
@@ -41,12 +84,18 @@ export async function GET(
         category: node.category,
         parentId: node.parentId ? node.parentId.toString() : null,
         ancestors: node.ancestors.map((a) => a.toString()),
+        breadcrumbs,
         status: node.status,
         health: node.health,
         protection: node.protection,
         chunkCount: node.chunkCount,
         digest: node.digest,
         isStarred: Boolean(star),
+        canEdit: Boolean(canEdit),
+        isOwner: Boolean(isOwner),
+        downloadRestricted: await isNodeDownloadRestrictedEffective(node),
+        ownDownloadRestricted:
+          typeof node.downloadRestricted === "boolean" ? node.downloadRestricted : null,
         createdAt: node.createdAt,
         updatedAt: node.updatedAt,
         updatedAtFormatted: formatDate(node.updatedAt),
@@ -61,6 +110,7 @@ const patchSchema = z.object({
   name: z.string().min(1).max(255).optional(),
   parentId: z.string().nullable().optional(),
   isStarred: z.boolean().optional(),
+  downloadRestricted: z.boolean().nullable().optional(),
 });
 
 export async function PATCH(
@@ -83,9 +133,26 @@ export async function PATCH(
     );
 
     const body = await req.json();
-    const { name, parentId, isStarred } = patchSchema.parse(body);
+    const { name, parentId, isStarred, downloadRestricted } = patchSchema.parse(body);
 
     let updatedNode = node;
+
+    if (downloadRestricted !== undefined) {
+      const isSystemAdmin = auth.user.role === "admin" || auth.user.role === "owner";
+      const isOwner = node.ownerId.equals(auth.user._id);
+      if (!isSystemAdmin && !isOwner) {
+        throw new UnauthorizedError("Only administrators or file owner can toggle download restrictions");
+      }
+
+      updatedNode = await setNodeDownloadRestricted(nodeId, downloadRestricted);
+
+      await logAudit({
+        actor: { type: "user", id: auth.user._id.toString(), email: auth.user.email },
+        action: downloadRestricted ? "node_download_restricted" : "node_download_unrestricted",
+        nodeId,
+        outcome: "ok",
+      });
+    }
 
     if (name !== undefined) {
       updatedNode = await renameNode(nodeId, auth.user._id, name);
@@ -130,6 +197,11 @@ export async function PATCH(
         id: updatedNode._id.toString(),
         name: updatedNode.name,
         parentId: updatedNode.parentId ? updatedNode.parentId.toString() : null,
+        downloadRestricted: await isNodeDownloadRestrictedEffective(updatedNode),
+        ownDownloadRestricted:
+          typeof updatedNode.downloadRestricted === "boolean"
+            ? updatedNode.downloadRestricted
+            : null,
       },
     });
   } catch (err) {
@@ -156,12 +228,8 @@ export async function DELETE(
       node
     );
 
-    const nodesCol = await collections.nodes();
-    // Set status deleting so GC worker frees chunks and objects
-    await nodesCol.updateOne(
-      { _id: nodeId },
-      { $set: { status: "deleting", updatedAt: new Date() } }
-    );
+    const isSystemAdmin = auth.user.role === "admin" || auth.user.role === "owner";
+    await hardDeleteNode(nodeId, isSystemAdmin ? undefined : auth.user._id);
 
     await logAudit({
       actor: { type: "user", id: auth.user._id.toString(), email: auth.user.email },
@@ -170,7 +238,7 @@ export async function DELETE(
       outcome: "ok",
     });
 
-    return okResponse({ message: "Item queued for permanent deletion" });
+    return okResponse({ message: "Item permanently deleted from database and storage" });
   } catch (err) {
     return errorResponse(err);
   }

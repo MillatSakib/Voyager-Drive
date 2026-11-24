@@ -1,4 +1,4 @@
-# Custom Drive
+# VoyagerDrive
 
 A secure, multi-user, Google-Drive-style cloud platform where every file is split into fixed-size chunks, envelope-encrypted with AES-256-GCM, and scattered across multiple Cloudflare R2 buckets (across multiple Cloudflare accounts) like sectors on a physical hard disk.
 

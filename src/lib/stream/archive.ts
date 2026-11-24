@@ -2,6 +2,7 @@ import { ZipArchive } from "archiver";
 import { PassThrough, Readable } from "stream";
 import { collections, NodeDoc } from "../db";
 import { createContentStream } from "./engine";
+import { resolveEffectiveDownloadRestrictedMap } from "../nodes/repo";
 
 export async function createZipStream(rootNode: NodeDoc): Promise<Readable> {
   const archive = new (ZipArchive as any)({ zlib: { level: 6 } });
@@ -10,15 +11,26 @@ export async function createZipStream(rootNode: NodeDoc): Promise<Readable> {
 
   const nodesCol = await collections.nodes();
 
-  const addNodeToZip = async (node: NodeDoc, relativePath: string) => {
+  const addNodeToZip = async (node: NodeDoc, relativePath: string, skipCheck = false) => {
+    if (!skipCheck) {
+      const restrictedMap = await resolveEffectiveDownloadRestrictedMap([node]);
+      if (restrictedMap.get(node._id.toString())?.effective) {
+        return;
+      }
+    }
+
     if (node.type === "folder") {
       const children = await nodesCol
         .find({ parentId: node._id, status: "ready" })
         .toArray();
+      const childRestrictions = await resolveEffectiveDownloadRestrictedMap(children);
 
       for (const child of children) {
+        if (childRestrictions.get(child._id.toString())?.effective) {
+          continue;
+        }
         const childPath = relativePath ? `${relativePath}/${child.name}` : child.name;
-        await addNodeToZip(child, childPath);
+        await addNodeToZip(child, childPath, true);
       }
     } else {
       // Decrypt and stream file

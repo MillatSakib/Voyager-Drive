@@ -6,6 +6,7 @@ import { validateSession } from "@/lib/auth/session";
 import { authorize } from "@/lib/authz";
 import { encryptVault } from "@/lib/crypto/vault";
 import { getChunkStore } from "@/lib/storage";
+import { reconcileClusterStorage } from "@/lib/storage/allocator";
 import { env } from "@/lib/env";
 import { logAudit } from "@/lib/audit";
 import { okResponse, errorResponse, UnauthorizedError, ConflictError, BadRequestError } from "@/lib/http";
@@ -15,13 +16,23 @@ export async function GET(req: NextRequest) {
     const auth = await validateSession(req);
     if (!auth) throw new UnauthorizedError("Not authenticated");
 
-    authorize(
-      { type: "user", id: auth.user._id, role: auth.user.role, email: auth.user.email },
-      "admin"
-    );
+    const url = new URL(req.url);
+    const isSystemAdmin = auth.user.role === "admin" || auth.user.role === "owner";
+    const showAll = url.searchParams.get("all") === "true" && isSystemAdmin;
+
+    await reconcileClusterStorage();
 
     const bucketsCol = await collections.buckets();
-    const buckets = await bucketsCol.find({}).sort({ createdAt: 1 }).toArray();
+    const query: any = (showAll && isSystemAdmin)
+      ? {}
+      : {
+          $or: [
+            { ownerId: auth.user._id },
+            ...(isSystemAdmin ? [{ ownerId: { $exists: false } }, { ownerId: null }] : []),
+          ],
+        };
+
+    const buckets = await bucketsCol.find(query).sort({ createdAt: 1 }).toArray();
 
     const formatted = buckets.map((b) => ({
       id: b._id.toString(),
@@ -49,40 +60,75 @@ export async function GET(req: NextRequest) {
 
 const addBucketSchema = z.object({
   label: z.string().min(1).max(100),
-  cloudAccountId: z.string().min(1),
-  cloudAccountAlias: z.string().min(1).default("Account 1"),
-  bucketName: z.string().min(1),
+  cloudAccountId: z
+    .string()
+    .trim()
+    .regex(/^[a-zA-Z0-9_-]{4,64}$/, "Invalid Cloudflare Account ID format"),
+  cloudAccountAlias: z.string().min(1).max(100).default("Account 1"),
+  bucketName: z
+    .string()
+    .trim()
+    .regex(/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/, "Invalid R2 bucket name format"),
   accessKeyId: z.string().min(1),
   secretAccessKey: z.string().min(1),
-  endpoint: z.string().optional(),
+  endpoint: z.string().trim().optional(),
   capacityBytes: z.coerce.number().positive().default(env.DEFAULT_BUCKET_CAPACITY_BYTES),
 });
+
+function validateR2Endpoint(rawEndpoint: string | undefined, accountId: string): string {
+  const defaultEndpoint = `https://${accountId.toLowerCase()}.r2.cloudflarestorage.com`;
+  if (!rawEndpoint) {
+    return defaultEndpoint;
+  }
+
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(rawEndpoint);
+  } catch {
+    throw new BadRequestError("Invalid R2 endpoint URL");
+  }
+
+  if (parsedUrl.protocol !== "https:") {
+    throw new BadRequestError("R2 endpoint must use HTTPS");
+  }
+  if (parsedUrl.username || parsedUrl.password || parsedUrl.port) {
+    throw new BadRequestError("R2 endpoint must not contain credentials or custom ports");
+  }
+  if ((parsedUrl.pathname && parsedUrl.pathname !== "/") || parsedUrl.search || parsedUrl.hash) {
+    throw new BadRequestError("R2 endpoint must be a clean origin URL");
+  }
+
+  const host = parsedUrl.hostname.toLowerCase();
+  if (!/^[a-z0-9-]+(\.[a-z0-9-]+)*\.r2\.cloudflarestorage\.com$/.test(host)) {
+    throw new BadRequestError(
+      "Endpoint must be a valid *.r2.cloudflarestorage.com domain"
+    );
+  }
+
+  return `https://${host}`;
+}
 
 export async function POST(req: NextRequest) {
   try {
     const auth = await validateSession(req);
     if (!auth) throw new UnauthorizedError("Not authenticated");
 
-    authorize(
-      { type: "user", id: auth.user._id, role: auth.user.role, email: auth.user.email },
-      "admin"
-    );
-
     const body = await req.json();
     const parsed = addBucketSchema.parse(body);
 
+    const endpoint = validateR2Endpoint(parsed.endpoint, parsed.cloudAccountId);
+
     const bucketsCol = await collections.buckets();
     const existing = await bucketsCol.findOne({
+      ownerId: auth.user._id,
       cloudAccountId: parsed.cloudAccountId,
       bucketName: parsed.bucketName,
     });
     if (existing) {
-      throw new ConflictError("A bucket with this Account ID and Bucket Name already exists");
+      throw new ConflictError("A bucket with this Account ID and Bucket Name already exists in your account");
     }
 
     const bucketId = new ObjectId();
-    const endpoint =
-      parsed.endpoint || `https://${parsed.cloudAccountId}.r2.cloudflarestorage.com`;
 
     // Encrypt credentials
     const credsJson = JSON.stringify({
@@ -109,6 +155,7 @@ export async function POST(req: NextRequest) {
 
     const newBucket: BucketDoc = {
       _id: bucketId,
+      ownerId: auth.user._id,
       label: parsed.label,
       cloudAccountId: parsed.cloudAccountId,
       cloudAccountAlias: parsed.cloudAccountAlias,

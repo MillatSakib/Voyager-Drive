@@ -34,6 +34,9 @@ yarn-error.log*
 .env*
 !.env.example
 
+# local fs storage driver chunks
+.storage_fs/
+
 # vercel
 .vercel
 

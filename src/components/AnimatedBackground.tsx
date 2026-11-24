@@ -345,7 +345,7 @@ export const AnimatedBackground: React.FC = () => {
       {/* 1. Subtle Crimson & Rose Aurora Atmosphere at top (Underneath everything: z-0) */}
       <div
         aria-hidden="true"
-        className="fixed inset-0 pointer-events-none z-0 overflow-hidden select-none transition-colors duration-300"
+        className="fixed inset-0 pointer-events-none z-0 overflow-hidden select-none"
       >
         <div className="absolute top-0 left-1/2 -translate-x-1/2 w-[1200px] h-[520px] bg-[radial-gradient(ellipse_at_top,_var(--tw-gradient-stops))] from-red-600/20 via-rose-500/10 to-transparent rounded-full blur-[120px] pointer-events-none -z-10" />
       </div>

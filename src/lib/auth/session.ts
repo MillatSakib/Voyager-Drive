@@ -14,13 +14,25 @@ export interface SessionContext {
   user: UserDoc;
 }
 
-export function extractClientIp(req: NextRequest | Headers): string {
-  const headers = req instanceof NextRequest ? req.headers : req;
-  const xForwardedFor = headers.get("x-forwarded-for");
-  if (xForwardedFor) {
-    const ips = xForwardedFor.split(",").map((ip) => ip.trim());
-    const hops = Math.min(env.TRUSTED_PROXY_HOPS, ips.length);
-    return ips[ips.length - hops] || ips[0];
+export function extractClientIp(req?: NextRequest | Request | Headers | null): string {
+  if (!req) return "127.0.0.1";
+  const headers =
+    "headers" in req && req.headers && typeof (req.headers as Headers).get === "function"
+      ? (req.headers as Headers)
+      : typeof (req as Headers).get === "function"
+      ? (req as Headers)
+      : null;
+
+  const xForwardedFor = headers?.get("x-forwarded-for");
+  if (xForwardedFor && env.TRUSTED_PROXY_HOPS > 0) {
+    const ips = xForwardedFor
+      .split(",")
+      .map((ip) => ip.trim())
+      .filter((ip) => /^[a-fA-F0-9.:]{3,45}$/.test(ip));
+    if (ips.length > 0) {
+      const hops = Math.min(env.TRUSTED_PROXY_HOPS, ips.length);
+      return ips[ips.length - hops] || ips[0];
+    }
   }
   return "127.0.0.1";
 }
@@ -75,12 +87,17 @@ export async function clearSessionCookie(): Promise<void> {
   cookieStore.delete(SESSION_COOKIE_NAME);
 }
 
-export async function getSessionTokenFromRequest(req?: NextRequest): Promise<string | null> {
+export async function getSessionTokenFromRequest(req?: NextRequest | Request): Promise<string | null> {
   if (req) {
-    const cookie = req.cookies.get(SESSION_COOKIE_NAME)?.value;
-    if (cookie) return cookie;
-    const header = req.headers.get("x-session-token");
-    if (header) return header;
+    if ("cookies" in req && req.cookies && typeof (req.cookies as any).get === "function") {
+      const cookie = (req.cookies as any).get(SESSION_COOKIE_NAME)?.value;
+      if (cookie) return cookie;
+    }
+    const headers = "headers" in req && req.headers ? req.headers : (req as any);
+    if (typeof headers?.get === "function") {
+      const header = headers.get("x-session-token");
+      if (header) return header;
+    }
   }
   try {
     const cookieStore = await cookies();

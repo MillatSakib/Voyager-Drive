@@ -57,29 +57,29 @@ export default function SetupPage() {
   };
 
   return (
-    <div className="min-h-screen bg-black text-white flex items-center justify-center p-4 font-sans select-none">
-      <div className="w-full max-w-lg p-8 sm:p-9 rounded-3xl bg-zinc-950 border border-white/10 shadow-2xl space-y-6">
+    <div className="min-h-screen bg-slate-50 dark:bg-black text-slate-900 dark:text-white flex items-center justify-center p-4 font-sans select-none">
+      <div className="w-full max-w-lg p-8 sm:p-9 rounded-3xl bg-white dark:bg-zinc-950 border border-slate-200 dark:border-white/10 shadow-xl space-y-6">
         {!setupResult ? (
           <form onSubmit={handleSubmit} className="space-y-6">
             <div className="text-center space-y-2">
               <div className="w-12 h-12 mx-auto rounded-2xl bg-gradient-to-tr from-red-600 to-rose-600 flex items-center justify-center text-white shadow-lg shadow-red-600/30">
                 <Lock className="w-6 h-6" />
               </div>
-              <h1 className="text-xl font-bold">Custom Drive Initial Setup</h1>
-              <p className="text-xs text-zinc-400">
+              <h1 className="text-xl font-bold text-slate-900 dark:text-white">VoyagerDrive Initial Setup</h1>
+              <p className="text-xs text-slate-500 dark:text-zinc-400">
                 Create the system owner account using your one-time setup token
               </p>
             </div>
 
             {error && (
-              <div className="p-3 bg-red-500/10 border border-red-500/20 text-red-400 text-xs rounded-xl text-center">
+              <div className="p-3 bg-red-500/10 border border-red-500/20 text-red-500 text-xs rounded-xl text-center font-medium">
                 {error}
               </div>
             )}
 
             <div className="space-y-4">
               <div>
-                <label className="text-xs font-semibold text-zinc-400 block mb-1">
+                <label className="text-xs font-semibold text-slate-600 dark:text-zinc-400 block mb-1">
                   SETUP_TOKEN
                 </label>
                 <input
@@ -88,24 +88,24 @@ export default function SetupPage() {
                   value={setupToken}
                   onChange={(e) => setSetupToken(e.target.value)}
                   placeholder="Paste your SETUP_TOKEN from env"
-                  className="w-full px-3.5 py-2.5 bg-black border border-white/10 rounded-xl text-xs text-white focus:outline-none focus:border-red-500"
+                  className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-black border border-slate-200 dark:border-white/10 rounded-xl text-xs text-slate-900 dark:text-white focus:outline-none focus:border-red-500 shadow-inner"
                 />
               </div>
 
               <div>
-                <label className="text-xs font-semibold text-zinc-400 block mb-1">Your Name</label>
+                <label className="text-xs font-semibold text-slate-600 dark:text-zinc-400 block mb-1">Your Name</label>
                 <input
                   type="text"
                   required
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                   placeholder="Admin Name"
-                  className="w-full px-3.5 py-2.5 bg-black border border-white/10 rounded-xl text-xs text-white focus:outline-none focus:border-red-500"
+                  className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-black border border-slate-200 dark:border-white/10 rounded-xl text-xs text-slate-900 dark:text-white focus:outline-none focus:border-red-500 shadow-inner"
                 />
               </div>
 
               <div>
-                <label className="text-xs font-semibold text-zinc-400 block mb-1">
+                <label className="text-xs font-semibold text-slate-600 dark:text-zinc-400 block mb-1">
                   Owner Email
                 </label>
                 <input
@@ -114,12 +114,12 @@ export default function SetupPage() {
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="admin@example.com"
-                  className="w-full px-3.5 py-2.5 bg-black border border-white/10 rounded-xl text-xs text-white focus:outline-none focus:border-red-500"
+                  className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-black border border-slate-200 dark:border-white/10 rounded-xl text-xs text-slate-900 dark:text-white focus:outline-none focus:border-red-500 shadow-inner"
                 />
               </div>
 
               <div>
-                <label className="text-xs font-semibold text-zinc-400 block mb-1">
+                <label className="text-xs font-semibold text-slate-600 dark:text-zinc-400 block mb-1">
                   Owner Password (&ge;12 chars)
                 </label>
                 <input
@@ -128,7 +128,7 @@ export default function SetupPage() {
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="Choose a strong password"
-                  className="w-full px-3.5 py-2.5 bg-black border border-white/10 rounded-xl text-xs text-white focus:outline-none focus:border-red-500"
+                  className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-black border border-slate-200 dark:border-white/10 rounded-xl text-xs text-slate-900 dark:text-white focus:outline-none focus:border-red-500 shadow-inner"
                 />
               </div>
             </div>
@@ -136,7 +136,7 @@ export default function SetupPage() {
             <button
               type="submit"
               disabled={loading}
-              className="w-full py-3 bg-red-600 hover:bg-red-500 text-white rounded-xl text-xs font-semibold shadow-lg shadow-red-600/30 transition-all hover:scale-[1.02] disabled:opacity-50"
+              className="w-full py-3 bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white rounded-xl text-xs font-semibold shadow-lg shadow-red-600/30 transition-all hover:scale-[1.02] disabled:opacity-50 cursor-pointer"
             >
               {loading ? "Configuring Owner Account..." : "Complete Setup"}
             </button>
@@ -144,23 +144,23 @@ export default function SetupPage() {
         ) : (
           // Setup success: TOTP & Recovery Codes
           <div className="space-y-6 text-center">
-            <div className="w-12 h-12 mx-auto rounded-2xl bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 flex items-center justify-center">
+            <div className="w-12 h-12 mx-auto rounded-2xl bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 flex items-center justify-center">
               <ShieldCheck className="w-6 h-6" />
             </div>
             <div>
-              <h2 className="text-lg font-bold">Owner Account Created</h2>
-              <p className="text-xs text-zinc-400 mt-1">
+              <h2 className="text-lg font-bold text-slate-900 dark:text-white">Owner Account Created</h2>
+              <p className="text-xs text-slate-500 dark:text-zinc-400 mt-1">
                 Save your 2FA authenticator secret and backup recovery codes safely!
               </p>
             </div>
 
             {/* TOTP Secret */}
-            <div className="p-4 rounded-2xl bg-black border border-white/10 text-left space-y-2">
-              <span className="text-[11px] font-semibold text-zinc-400 block">
+            <div className="p-4 rounded-2xl bg-slate-50 dark:bg-black border border-slate-200 dark:border-white/10 text-left space-y-2 shadow-inner">
+              <span className="text-[11px] font-semibold text-slate-600 dark:text-zinc-400 block">
                 Authenticator Secret (Base32)
               </span>
               <div className="flex items-center justify-between">
-                <code className="text-xs font-mono text-amber-400 break-all">
+                <code className="text-xs font-mono text-amber-600 dark:text-amber-400 break-all font-semibold">
                   {setupResult.totp?.secret}
                 </code>
                 <button
@@ -169,30 +169,30 @@ export default function SetupPage() {
                     setCopiedSecret(true);
                     setTimeout(() => setCopiedSecret(false), 2000);
                   }}
-                  className="ml-2 p-1.5 hover:bg-white/10 rounded-lg text-zinc-400 hover:text-white"
+                  className="ml-2 p-1.5 hover:bg-slate-200 dark:hover:bg-white/10 rounded-lg text-slate-500 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white cursor-pointer"
                 >
-                  {copiedSecret ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4" />}
+                  {copiedSecret ? <Check className="w-4 h-4 text-emerald-500" /> : <Copy className="w-4 h-4" />}
                 </button>
               </div>
             </div>
 
             {/* Recovery Codes */}
-            <div className="p-4 rounded-2xl bg-black border border-white/10 text-left space-y-2">
+            <div className="p-4 rounded-2xl bg-slate-50 dark:bg-black border border-slate-200 dark:border-white/10 text-left space-y-2 shadow-inner">
               <div className="flex items-center justify-between">
-                <span className="text-[11px] font-semibold text-zinc-400">
+                <span className="text-[11px] font-semibold text-slate-600 dark:text-zinc-400">
                   Single-Use Recovery Codes
                 </span>
                 <button
                   onClick={copyCodes}
-                  className="text-xs text-red-400 hover:underline inline-flex items-center gap-1"
+                  className="text-xs text-red-600 dark:text-red-400 hover:underline inline-flex items-center gap-1 font-semibold cursor-pointer"
                 >
-                  {copiedCodes ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                  {copiedCodes ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
                   {copiedCodes ? "Copied" : "Copy All"}
                 </button>
               </div>
-              <div className="grid grid-cols-2 gap-2 pt-1 font-mono text-xs text-zinc-300">
+              <div className="grid grid-cols-2 gap-2 pt-1 font-mono text-xs text-slate-700 dark:text-zinc-300">
                 {setupResult.totp?.recoveryCodes?.map((code: string, i: number) => (
-                  <div key={i} className="bg-zinc-900 px-2.5 py-1.5 rounded-lg border border-white/5">
+                  <div key={i} className="bg-white dark:bg-zinc-900 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-white/5 font-semibold">
                     {code}
                   </div>
                 ))}
@@ -201,7 +201,7 @@ export default function SetupPage() {
 
             <button
               onClick={() => router.push("/")}
-              className="w-full py-3 bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white rounded-xl text-xs font-semibold shadow-lg shadow-red-600/30 inline-flex items-center justify-center gap-2"
+              className="w-full py-3 bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white rounded-xl text-xs font-semibold shadow-lg shadow-red-600/30 inline-flex items-center justify-center gap-2 cursor-pointer"
             >
               <span>Go to Drive Dashboard</span>
               <ArrowRight className="w-4 h-4" />

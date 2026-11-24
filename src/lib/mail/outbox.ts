@@ -35,6 +35,8 @@ export async function enqueueEmail(
   };
 
   await outboxCol.insertOne(doc);
+  // Dispatch immediately without waiting for 30s background tick
+  processOutbox().catch((e) => console.error("Immediate outbox error:", e));
   return doc._id;
 }
 

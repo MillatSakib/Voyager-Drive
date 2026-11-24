@@ -4,10 +4,12 @@ import { collections } from "@/lib/db";
 import { getValidShareByToken, validateShareSession } from "@/lib/shares/repo";
 import { validateSession } from "@/lib/auth/session";
 import { authorize } from "@/lib/authz";
+import { resolveShareNodeDownloadAllowed } from "@/lib/nodes/repo";
 import { parseRange } from "@/lib/stream/range";
 import { createContentStream } from "@/lib/stream/engine";
 import { logAudit } from "@/lib/audit";
-import { errorResponse, UnauthorizedError, NotFoundError } from "@/lib/http";
+import { errorResponse, UnauthorizedError, NotFoundError, ForbiddenError } from "@/lib/http";
+import { getMimeTypeFromFilename } from "@/lib/utils";
 
 const INLINE_ALLOWED_MIMES = new Set([
   "image/png",
@@ -15,6 +17,15 @@ const INLINE_ALLOWED_MIMES = new Set([
   "image/gif",
   "image/webp",
   "image/avif",
+  "image/svg+xml",
+  "image/bmp",
+  "image/x-icon",
+  "image/vnd.microsoft.icon",
+  "image/ico",
+  "image/tiff",
+  "image/apng",
+  "image/heic",
+  "image/heif",
   "video/mp4",
   "video/webm",
   "audio/mpeg",
@@ -44,9 +55,10 @@ export async function GET(
     const isOwner = loggedIn && loggedIn.user._id.equals(share.ownerId);
     const isInvitedUser =
       loggedIn && share.email && loggedIn.user.email.toLowerCase() === share.email.toLowerCase();
-    const session = await validateShareSession(share._id);
+    const session = await validateShareSession(share._id, req);
+    const isPublicNoAuth = !share.passwordHash && !share.requireOtp;
 
-    if (!isOwner && !isInvitedUser && !session) {
+    if (!isOwner && !isInvitedUser && !session && !isPublicNoAuth) {
       throw new UnauthorizedError("Access is locked");
     }
 
@@ -60,6 +72,8 @@ export async function GET(
     const url = new URL(req.url);
     const disposition = url.searchParams.get("disposition") || "inline";
 
+    const { allowed: effectiveAllowDownload } = await resolveShareNodeDownloadAllowed(node, share);
+
     // Authorize share principal
     authorize(
       {
@@ -67,7 +81,7 @@ export async function GET(
         shareId: share._id,
         email: share.email,
         role: share.role,
-        allowDownload: share.allowDownload,
+        allowDownload: effectiveAllowDownload,
         nodeId: share.nodeId,
       },
       disposition === "attachment" ? "download" : "view",
@@ -82,22 +96,31 @@ export async function GET(
       await sharesCol.updateOne({ _id: share._id }, { $inc: { viewCount: 1 } });
     }
 
-    let effectiveMime = node.mime || "application/octet-stream";
+    let effectiveMime = node.mime;
+    if (!effectiveMime || effectiveMime === "application/octet-stream") {
+      effectiveMime = getMimeTypeFromFilename(node.name, node.mime);
+    }
     let effectiveDisposition: "inline" | "attachment" = "inline";
+    const isAllowedInline = INLINE_ALLOWED_MIMES.has(effectiveMime) || effectiveMime.startsWith("image/");
 
-    if (disposition === "attachment" || !INLINE_ALLOWED_MIMES.has(effectiveMime)) {
+    if (disposition === "attachment" || !isAllowedInline) {
       effectiveDisposition = "attachment";
-      if (!INLINE_ALLOWED_MIMES.has(effectiveMime)) effectiveMime = "application/octet-stream";
+      if (!isAllowedInline) effectiveMime = "application/octet-stream";
     }
 
     if (
-      node.name.toLowerCase().endsWith(".svg") ||
       node.name.toLowerCase().endsWith(".html") ||
-      effectiveMime === "image/svg+xml" ||
-      effectiveMime === "text/html"
+      node.name.toLowerCase().endsWith(".htm") ||
+      node.name.toLowerCase().endsWith(".xhtml") ||
+      effectiveMime === "text/html" ||
+      effectiveMime === "application/xhtml+xml"
     ) {
       effectiveDisposition = "attachment";
       effectiveMime = "application/octet-stream";
+    }
+
+    if (effectiveDisposition === "attachment" && !effectiveAllowDownload) {
+      throw new ForbiddenError("Download is restricted for this item");
     }
 
     const headers = new Headers();
@@ -114,7 +137,14 @@ export async function GET(
     headers.set("Referrer-Policy", "no-referrer");
     headers.set("X-Robots-Tag", "noindex, nofollow");
 
-    if (effectiveMime !== "application/pdf") {
+    if (effectiveMime === "image/svg+xml") {
+      headers.set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline' data:; img-src data:; sandbox");
+    } else if (effectiveMime === "application/pdf") {
+      headers.set(
+        "Content-Security-Policy",
+        "default-src 'self' blob: data:; object-src 'self' blob: data:; frame-src 'self' blob: data:; frame-ancestors 'self';"
+      );
+    } else {
       headers.set("Content-Security-Policy", "sandbox; default-src 'none'");
     }
 

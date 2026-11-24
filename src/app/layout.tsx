@@ -22,15 +22,15 @@ export const viewport: Viewport = {
 };
 
 export const metadata: Metadata = {
-  title: "Seyam Drive | Personal Cloud Storage",
+  title: "VoyagerDrive | Personal Cloud Storage",
   description:
     "Ultra-fast, private, and secure personal cloud drive for your files and documents.",
   manifest: "/manifest.json",
-  applicationName: "Seyam Drive",
+  applicationName: "VoyagerDrive",
   appleWebApp: {
     capable: true,
     statusBarStyle: "black-translucent",
-    title: "Drive",
+    title: "VoyagerDrive",
   },
   icons: {
     icon: [
@@ -61,7 +61,7 @@ export default function RootLayout({
           dangerouslySetInnerHTML={{
             __html: `
               try {
-                const theme = localStorage.getItem('seyam_drive_theme');
+                const theme = localStorage.getItem('custom_drive_theme') || localStorage.getItem('seyam_drive_theme');
                 if (theme === 'light') {
                   document.documentElement.classList.remove('dark');
                 } else {
@@ -78,7 +78,7 @@ export default function RootLayout({
         />
       </head>
       <body
-        className="min-h-full bg-slate-50 dark:bg-black text-slate-900 dark:text-slate-100 flex flex-col font-sans selection:bg-red-600 selection:text-white transition-colors duration-200"
+        className="min-h-full bg-slate-50 dark:bg-black text-slate-900 dark:text-slate-100 flex flex-col font-sans selection:bg-red-600 selection:text-white"
         suppressHydrationWarning
       >
         {children}

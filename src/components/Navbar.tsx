@@ -12,6 +12,7 @@ import {
   Sun,
   Moon,
   Timer,
+  User,
 } from "lucide-react";
 import { StorageStats } from "@/lib/types";
 
@@ -26,6 +27,8 @@ interface NavbarProps {
   onLogout: () => void;
   isDark: boolean;
   onToggleTheme: (e: React.MouseEvent<HTMLButtonElement>) => void;
+  onOpenSettings?: () => void;
+  userProfile?: { name?: string; email?: string; role?: string } | null;
 }
 
 export const Navbar: React.FC<NavbarProps> = ({
@@ -39,12 +42,19 @@ export const Navbar: React.FC<NavbarProps> = ({
   onLogout,
   isDark,
   onToggleTheme,
+  onOpenSettings,
+  userProfile,
 }) => {
   const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
 
   const handleToggle = () => {
-    if (onToggleSidebar) onToggleSidebar();
-    else if (onToggleMobileSidebar) onToggleMobileSidebar();
+    if (typeof window !== "undefined" && window.innerWidth < 768) {
+      if (onToggleMobileSidebar) onToggleMobileSidebar();
+      else if (onToggleSidebar) onToggleSidebar();
+    } else {
+      if (onToggleSidebar) onToggleSidebar();
+      else if (onToggleMobileSidebar) onToggleMobileSidebar();
+    }
   };
 
   return (
@@ -68,7 +78,7 @@ export const Navbar: React.FC<NavbarProps> = ({
 
         <div>
           <h1 className="text-sm sm:text-base font-bold tracking-tight text-slate-900 dark:text-white flex items-center gap-1.5 select-none">
-            <span className="transition-colors duration-200">Custom</span>
+            <span className="transition-colors duration-200">Voyager</span>
             <span className="bg-gradient-to-r from-red-500 via-rose-500 to-red-600 bg-clip-text text-transparent font-extrabold animate-pulse">
               Drive
             </span>
@@ -152,7 +162,9 @@ export const Navbar: React.FC<NavbarProps> = ({
             <div className="w-14 h-1.5 bg-slate-300 dark:bg-white/[0.1] rounded-full overflow-hidden">
               <div
                 className="h-full bg-gradient-to-r from-red-600 to-rose-500 rounded-full transition-all duration-700 ease-out"
-                style={{ width: `${Math.max(stats.percentUsed, 3)}%` }}
+                style={{
+                  width: `${stats.totalBytes > 0 && stats.percentUsed > 0 ? Math.max(stats.percentUsed, 3) : 0}%`,
+                }}
               />
             </div>
           </div>
@@ -161,14 +173,14 @@ export const Navbar: React.FC<NavbarProps> = ({
         {/* 10-Minute Auto-Logout Session Timer Pill */}
         {sessionRemainingSeconds !== null && sessionRemainingSeconds !== undefined && (
           <div
-            className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-[11px] font-mono transition-all duration-300 ${
+            className={`flex items-center gap-1 sm:gap-1.5 px-2 py-1 sm:px-2.5 sm:py-1.5 rounded-xl border text-[10px] sm:text-[11px] font-mono transition-all duration-300 ${
               sessionRemainingSeconds < 120
                 ? "bg-red-500/15 border-red-500/40 text-red-500 animate-pulse"
                 : "bg-slate-100/90 dark:bg-black/90 border-black/[0.06] dark:border-white/[0.12] text-slate-700 dark:text-slate-300"
             }`}
             title="Auto logout: Session securely expires after 10 minutes on all devices"
           >
-            <Timer className={`w-3.5 h-3.5 ${sessionRemainingSeconds < 120 ? "text-red-500 animate-bounce" : "text-red-500"}`} />
+            <Timer className={`w-3 h-3 sm:w-3.5 sm:h-3.5 ${sessionRemainingSeconds < 120 ? "text-red-500 animate-bounce" : "text-red-500"}`} />
             <span className="font-semibold">
               {`${String(Math.floor(sessionRemainingSeconds / 60)).padStart(2, "0")}:${String(
                 sessionRemainingSeconds % 60
@@ -198,6 +210,22 @@ export const Navbar: React.FC<NavbarProps> = ({
             />
           </div>
         </button>
+
+        {/* User Profile / Settings button */}
+        {onOpenSettings && (
+          <button
+            onClick={onOpenSettings}
+            className="p-2 text-slate-600 dark:text-slate-300 hover:text-red-500 dark:hover:text-red-400 rounded-xl hover:bg-red-500/10 border border-black/[0.06] dark:border-white/[0.12] dark:bg-black/60 transition-all duration-300 hover:scale-105 active:scale-90 cursor-pointer flex items-center gap-1.5"
+            title={`Account Settings: ${userProfile?.name || userProfile?.email || "User"}`}
+          >
+            <User className="w-4 h-4" />
+            {userProfile?.name && (
+              <span className="hidden xl:inline text-xs font-semibold max-w-[100px] truncate">
+                {userProfile.name}
+              </span>
+            )}
+          </button>
+        )}
 
         {/* Logout button */}
         <button

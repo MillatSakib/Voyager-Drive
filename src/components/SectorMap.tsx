@@ -11,8 +11,10 @@ import {
   Layers,
   Wrench,
   AlertTriangle,
+  Plus,
 } from "lucide-react";
 import { formatBytes } from "@/lib/utils";
+import { AddBucketModal } from "./AddBucketModal";
 
 interface SectorCell {
   slot: number;
@@ -34,11 +36,16 @@ interface BucketSector {
   occupied: SectorCell[];
 }
 
-export const SectorMap: React.FC = () => {
+interface SectorMapProps {
+  onBucketAdded?: () => void;
+}
+
+export const SectorMap: React.FC<SectorMapProps> = ({ onBucketAdded }) => {
   const [buckets, setBuckets] = useState<BucketSector[]>([]);
   const [loading, setLoading] = useState(true);
   const [isScanning, setIsScanning] = useState(false);
   const [isHealing, setIsHealing] = useState(false);
+  const [isAddBucketOpen, setIsAddBucketOpen] = useState(false);
   const [hoveredCell, setHoveredCell] = useState<{
     bucketLabel: string;
     slot: number;
@@ -47,8 +54,22 @@ export const SectorMap: React.FC = () => {
     y: number;
   } | null>(null);
   const [selectedFileId, setSelectedFileId] = useState<string | null>(null);
+  const [isDark, setIsDark] = useState(true);
 
   const canvasRefs = useRef<Map<string, HTMLCanvasElement>>(new Map());
+
+  // Detect dark / light mode changes
+  useEffect(() => {
+    setIsDark(document.documentElement.classList.contains("dark"));
+    const observer = new MutationObserver(() => {
+      setIsDark(document.documentElement.classList.contains("dark"));
+    });
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["class"],
+    });
+    return () => observer.disconnect();
+  }, []);
 
   const loadSectorMap = async () => {
     try {
@@ -114,9 +135,9 @@ export const SectorMap: React.FC = () => {
         const cell = cellMap.get(slot);
 
         if (bucket.status === "offline") {
-          ctx.fillStyle = "#27272a"; // Zinc 800
+          ctx.fillStyle = isDark ? "#27272a" : "#cbd5e1"; // Zinc 800 vs Slate 300
         } else if (!cell) {
-          ctx.fillStyle = "#18181b"; // Zinc 900 (Free)
+          ctx.fillStyle = isDark ? "#18181b" : "#e2e8f0"; // Zinc 900 vs Slate 200 (Free)
         } else if (cell.state === "corrupt" || cell.state === "missing") {
           ctx.fillStyle = "#ef4444"; // Red 500 (Corrupt)
         } else if (selectedFileId && cell.mine?.fileId === selectedFileId) {
@@ -126,20 +147,20 @@ export const SectorMap: React.FC = () => {
         } else if (cell.mine) {
           ctx.fillStyle = "#e11d48"; // Rose 600 (Own file)
         } else {
-          ctx.fillStyle = "#52525b"; // Zinc 600 (Used)
+          ctx.fillStyle = isDark ? "#52525b" : "#94a3b8"; // Zinc 600 vs Slate 400 (Used)
         }
 
         ctx.fillRect(x, y, cellSize, cellSize);
 
         // Highlight border for own selected chunk
         if (cell && selectedFileId && cell.mine?.fileId === selectedFileId) {
-          ctx.strokeStyle = "#ffffff";
+          ctx.strokeStyle = isDark ? "#ffffff" : "#0f172a";
           ctx.lineWidth = 1.5;
           ctx.strokeRect(x, y, cellSize, cellSize);
         }
       }
     });
-  }, [buckets, selectedFileId]);
+  }, [buckets, selectedFileId, isDark]);
 
   const handleScan = async () => {
     setIsScanning(true);
@@ -172,34 +193,41 @@ export const SectorMap: React.FC = () => {
   );
 
   return (
-    <div className="space-y-6 text-white font-sans">
+    <div className="space-y-6 text-slate-900 dark:text-white font-sans">
       {/* Top Controls & Summary Bar */}
-      <div className="p-6 rounded-3xl bg-zinc-950 border border-white/10 flex flex-wrap items-center justify-between gap-6 shadow-2xl">
-        <div className="flex items-center gap-4">
-          <div className="p-3.5 rounded-2xl bg-gradient-to-tr from-red-600/20 to-rose-600/10 border border-red-500/20 text-red-500 shadow-xl shadow-red-500/10">
-            <Cpu className="w-6 h-6 animate-pulse" />
+      <div className="p-4 sm:p-6 rounded-3xl bg-white dark:bg-zinc-950 border border-slate-200 dark:border-white/10 flex flex-col md:flex-row md:items-center justify-between gap-4 sm:gap-6 shadow-md dark:shadow-2xl">
+        <div className="flex items-center gap-3.5 sm:gap-4">
+          <div className="p-3 sm:p-3.5 rounded-2xl bg-gradient-to-tr from-red-600/20 to-rose-600/10 border border-red-500/20 text-red-500 shadow-xl shadow-red-500/10 shrink-0">
+            <Cpu className="w-5 h-5 sm:w-6 sm:h-6 animate-pulse" />
           </div>
           <div>
-            <h2 className="text-base font-semibold">Sector Map & Cluster Integrity</h2>
-            <p className="text-xs text-zinc-400 mt-0.5">
+            <h2 className="text-sm sm:text-base font-semibold text-slate-900 dark:text-white">Sector Map & Cluster Integrity</h2>
+            <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
               Live physical chunk distribution across Cloudflare R2 buckets
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+          <button
+            onClick={() => setIsAddBucketOpen(true)}
+            className="px-3.5 sm:px-4 py-2 bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 rounded-xl text-xs font-semibold text-white inline-flex items-center gap-1.5 sm:gap-2 shadow-lg shadow-red-600/30 transition-all hover:scale-105 cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            Add Bucket
+          </button>
           <button
             onClick={handleScan}
             disabled={isScanning}
-            className="px-4 py-2 bg-zinc-900 hover:bg-zinc-800 border border-white/10 rounded-xl text-xs font-semibold text-zinc-200 inline-flex items-center gap-2 transition-all hover:scale-105 cursor-pointer disabled:opacity-50"
+            className="px-3.5 sm:px-4 py-2 bg-slate-100 hover:bg-slate-200 dark:bg-zinc-900 dark:hover:bg-zinc-800 border border-slate-200 dark:border-white/10 rounded-xl text-xs font-semibold text-slate-700 dark:text-zinc-200 inline-flex items-center gap-1.5 sm:gap-2 transition-all hover:scale-105 cursor-pointer disabled:opacity-50"
           >
-            <Activity className={`w-3.5 h-3.5 text-blue-400 ${isScanning ? "animate-spin" : ""}`} />
+            <Activity className={`w-3.5 h-3.5 text-blue-500 dark:text-blue-400 ${isScanning ? "animate-spin" : ""}`} />
             {isScanning ? "Scanning..." : "Integrity Scan"}
           </button>
           <button
             onClick={handleHeal}
             disabled={isHealing}
-            className="px-4 py-2 bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 rounded-xl text-xs font-semibold text-white inline-flex items-center gap-2 shadow-lg shadow-red-600/30 transition-all hover:scale-105 cursor-pointer disabled:opacity-50"
+            className="px-3.5 sm:px-4 py-2 bg-slate-100 hover:bg-slate-200 dark:bg-zinc-900 dark:hover:bg-zinc-800 border border-slate-200 dark:border-white/10 rounded-xl text-xs font-semibold text-slate-700 dark:text-zinc-200 inline-flex items-center gap-1.5 sm:gap-2 transition-all hover:scale-105 cursor-pointer disabled:opacity-50"
           >
             <Wrench className={`w-3.5 h-3.5 ${isHealing ? "animate-spin" : ""}`} />
             {isHealing ? "Healing..." : "Self-Heal Cluster"}
@@ -208,50 +236,50 @@ export const SectorMap: React.FC = () => {
       </div>
 
       {/* Cluster Stats Strip */}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-        <div className="p-4 rounded-2xl bg-zinc-950 border border-white/10 flex items-center justify-between">
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-3 sm:gap-4">
+        <div className="p-4 rounded-2xl bg-white dark:bg-zinc-950 border border-slate-200 dark:border-white/10 flex items-center justify-between shadow-sm">
           <div>
-            <p className="text-[11px] text-zinc-500 uppercase tracking-wider font-semibold">Total Capacity</p>
-            <p className="text-base font-bold text-white mt-1">{formatBytes(totalCapacity)}</p>
+            <p className="text-[11px] text-slate-500 dark:text-zinc-500 uppercase tracking-wider font-semibold">Total Capacity</p>
+            <p className="text-base font-bold text-slate-900 dark:text-white mt-1">{formatBytes(totalCapacity)}</p>
           </div>
-          <HardDrive className="w-5 h-5 text-zinc-600" />
+          <HardDrive className="w-5 h-5 text-slate-400 dark:text-zinc-600" />
         </div>
-        <div className="p-4 rounded-2xl bg-zinc-950 border border-white/10 flex items-center justify-between">
+        <div className="p-4 rounded-2xl bg-white dark:bg-zinc-950 border border-slate-200 dark:border-white/10 flex items-center justify-between shadow-sm">
           <div>
-            <p className="text-[11px] text-zinc-500 uppercase tracking-wider font-semibold">Cluster Space Used</p>
-            <p className="text-base font-bold text-white mt-1">{formatBytes(totalUsed + totalReserved)}</p>
+            <p className="text-[11px] text-slate-500 dark:text-zinc-500 uppercase tracking-wider font-semibold">Cluster Space Used</p>
+            <p className="text-base font-bold text-slate-900 dark:text-white mt-1">{formatBytes(totalUsed + totalReserved)}</p>
           </div>
-          <Layers className="w-5 h-5 text-zinc-600" />
+          <Layers className="w-5 h-5 text-slate-400 dark:text-zinc-600" />
         </div>
-        <div className="p-4 rounded-2xl bg-zinc-950 border border-white/10 flex items-center justify-between">
+        <div className="p-4 rounded-2xl bg-white dark:bg-zinc-950 border border-slate-200 dark:border-white/10 flex items-center justify-between shadow-sm">
           <div>
-            <p className="text-[11px] text-zinc-500 uppercase tracking-wider font-semibold">Active Chunks</p>
-            <p className="text-base font-bold text-white mt-1">{totalOccupiedChunks}</p>
+            <p className="text-[11px] text-slate-500 dark:text-zinc-500 uppercase tracking-wider font-semibold">Active Chunks</p>
+            <p className="text-base font-bold text-slate-900 dark:text-white mt-1">{totalOccupiedChunks}</p>
           </div>
           <ShieldCheck className="w-5 h-5 text-emerald-500" />
         </div>
-        <div className="p-4 rounded-2xl bg-zinc-950 border border-white/10 flex items-center justify-between">
+        <div className="p-4 rounded-2xl bg-white dark:bg-zinc-950 border border-slate-200 dark:border-white/10 flex items-center justify-between shadow-sm">
           <div>
-            <p className="text-[11px] text-zinc-500 uppercase tracking-wider font-semibold">Corrupt / Damaged</p>
-            <p className={`text-base font-bold mt-1 ${corruptChunksCount > 0 ? "text-red-400" : "text-zinc-400"}`}>
+            <p className="text-[11px] text-slate-500 dark:text-zinc-500 uppercase tracking-wider font-semibold">Corrupt / Damaged</p>
+            <p className={`text-base font-bold mt-1 ${corruptChunksCount > 0 ? "text-red-500" : "text-slate-400 dark:text-zinc-400"}`}>
               {corruptChunksCount}
             </p>
           </div>
           {corruptChunksCount > 0 ? (
             <AlertTriangle className="w-5 h-5 text-red-500 animate-bounce" />
           ) : (
-            <ShieldCheck className="w-5 h-5 text-zinc-600" />
+            <ShieldCheck className="w-5 h-5 text-slate-400 dark:text-zinc-600" />
           )}
         </div>
       </div>
 
       {/* Legend */}
-      <div className="flex flex-wrap items-center gap-5 px-4 text-xs text-zinc-400">
+      <div className="flex flex-wrap items-center gap-5 px-4 text-xs text-slate-600 dark:text-zinc-400 font-medium">
         <span className="flex items-center gap-2">
-          <span className="w-3 h-3 rounded bg-zinc-900 border border-white/10" /> Free Sector
+          <span className="w-3 h-3 rounded bg-slate-200 dark:bg-zinc-900 border border-slate-300 dark:border-white/10" /> Free Sector
         </span>
         <span className="flex items-center gap-2">
-          <span className="w-3 h-3 rounded bg-zinc-600" /> Used Sector
+          <span className="w-3 h-3 rounded bg-slate-400 dark:bg-zinc-600" /> Used Sector
         </span>
         <span className="flex items-center gap-2">
           <span className="w-3 h-3 rounded bg-rose-600" /> My File Chunk
@@ -268,26 +296,46 @@ export const SectorMap: React.FC = () => {
       </div>
 
       {/* Bucket Grid Panels */}
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-        {buckets.map((bucket) => {
+      {buckets.length === 0 ? (
+        <div className="p-12 rounded-3xl bg-white dark:bg-zinc-950 border border-dashed border-slate-300 dark:border-white/10 text-center flex flex-col items-center justify-center space-y-4 shadow-sm">
+          <div className="p-4 rounded-3xl bg-red-600/10 border border-red-500/20 text-red-500">
+            <HardDrive className="w-8 h-8" />
+          </div>
+          <div className="max-w-md space-y-1">
+            <h3 className="text-base font-bold text-slate-900 dark:text-white">No Storage Buckets Connected</h3>
+            <p className="text-xs text-slate-500 dark:text-zinc-400">
+              Connect your Cloudflare R2 bucket tokens to start storing, encrypting, and scattering file chunks across your multi-bucket cluster.
+            </p>
+          </div>
+          <button
+            onClick={() => setIsAddBucketOpen(true)}
+            className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-xs font-semibold text-white shadow-lg shadow-red-600/30 flex items-center gap-2 transition-all hover:scale-105 cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+            Add Your First Bucket
+          </button>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+          {buckets.map((bucket) => {
           const usedPct = Math.round(((bucket.usedBytes + bucket.reservedBytes) / bucket.capacityBytes) * 100);
           return (
             <div
               key={bucket.id}
-              className="p-5 rounded-3xl bg-zinc-950 border border-white/10 shadow-xl flex flex-col space-y-4"
+              className="p-5 rounded-3xl bg-white dark:bg-zinc-950 border border-slate-200 dark:border-white/10 shadow-md dark:shadow-xl flex flex-col space-y-4"
             >
               <div className="flex items-center justify-between">
                 <div>
-                  <h4 className="text-sm font-semibold text-white">{bucket.label}</h4>
-                  <p className="text-[11px] text-zinc-400 font-mono mt-0.5">
+                  <h4 className="text-sm font-semibold text-slate-900 dark:text-white">{bucket.label}</h4>
+                  <p className="text-[11px] text-slate-500 dark:text-zinc-400 font-mono mt-0.5">
                     {bucket.cloudAccountAlias} • {bucket.label}
                   </p>
                 </div>
                 <span
                   className={`text-[10px] uppercase tracking-wider font-bold px-2 py-0.5 rounded-full ${
                     bucket.status === "active"
-                      ? "bg-emerald-500/10 text-emerald-400 border border-emerald-500/20"
-                      : "bg-red-500/10 text-red-400 border border-red-500/20"
+                      ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20"
+                      : "bg-red-500/10 text-red-600 dark:text-red-400 border border-red-500/20"
                   }`}
                 >
                   {bucket.status}
@@ -296,11 +344,11 @@ export const SectorMap: React.FC = () => {
 
               {/* Progress bar */}
               <div className="space-y-1.5">
-                <div className="flex justify-between text-[11px] text-zinc-400">
+                <div className="flex justify-between text-[11px] text-slate-600 dark:text-zinc-400 font-medium">
                   <span>{formatBytes(bucket.usedBytes + bucket.reservedBytes)} used</span>
                   <span>{usedPct}% full</span>
                 </div>
-                <div className="w-full h-1.5 bg-zinc-900 rounded-full overflow-hidden">
+                <div className="w-full h-1.5 bg-slate-200 dark:bg-zinc-900 rounded-full overflow-hidden">
                   <div
                     className="h-full bg-gradient-to-r from-red-600 to-rose-600 transition-all duration-500"
                     style={{ width: `${Math.min(usedPct, 100)}%` }}
@@ -309,7 +357,7 @@ export const SectorMap: React.FC = () => {
               </div>
 
               {/* Canvas Disk Sectors Grid */}
-              <div className="relative p-2 rounded-2xl bg-black/60 border border-white/5 flex items-center justify-center overflow-hidden">
+              <div className="relative p-2.5 rounded-2xl bg-slate-100/90 dark:bg-black/60 border border-slate-200 dark:border-white/5 flex items-center justify-center overflow-x-auto max-w-full shadow-inner">
                 <canvas
                   ref={(el) => {
                     if (el) canvasRefs.current.set(bucket.id, el);
@@ -350,6 +398,7 @@ export const SectorMap: React.FC = () => {
           );
         })}
       </div>
+      )}
 
       {/* Floating Tooltip */}
       {hoveredCell && (
@@ -360,28 +409,38 @@ export const SectorMap: React.FC = () => {
             top: hoveredCell.y + 12,
             pointerEvents: "none",
           }}
-          className="z-50 p-3 rounded-xl bg-zinc-900 border border-white/20 text-white shadow-2xl text-xs space-y-1"
+          className="z-50 p-3 rounded-xl bg-white dark:bg-zinc-900 border border-slate-200 dark:border-white/20 text-slate-900 dark:text-white shadow-2xl text-xs space-y-1"
         >
-          <p className="font-semibold text-red-400">{hoveredCell.bucketLabel}</p>
-          <p className="text-zinc-400 font-mono text-[11px]">Sector Slot #{hoveredCell.slot}</p>
+          <p className="font-semibold text-red-600 dark:text-red-400">{hoveredCell.bucketLabel}</p>
+          <p className="text-slate-500 dark:text-zinc-400 font-mono text-[11px]">Sector Slot #{hoveredCell.slot}</p>
           {hoveredCell.cell ? (
             <>
-              <p className="text-zinc-200">
-                State: <span className="font-semibold text-emerald-400">{hoveredCell.cell.state}</span> (
+              <p className="text-slate-700 dark:text-zinc-200">
+                State: <span className="font-semibold text-emerald-600 dark:text-emerald-400">{hoveredCell.cell.state}</span> (
                 {hoveredCell.cell.role})
               </p>
               {hoveredCell.cell.mine && (
-                <p className="text-zinc-300">
-                  File: <span className="text-white font-medium">{hoveredCell.cell.mine.name}</span> (chunk #
+                <p className="text-slate-800 dark:text-zinc-300">
+                  File: <span className="text-slate-900 dark:text-white font-medium">{hoveredCell.cell.mine.name}</span> (chunk #
                   {hoveredCell.cell.mine.index})
                 </p>
               )}
             </>
           ) : (
-            <p className="text-zinc-500">Free unallocated sector</p>
+            <p className="text-slate-500 dark:text-zinc-500">Free unallocated sector</p>
           )}
         </div>
       )}
+
+      {/* Add Bucket Modal */}
+      <AddBucketModal
+        isOpen={isAddBucketOpen}
+        onClose={() => setIsAddBucketOpen(false)}
+        onSuccess={() => {
+          loadSectorMap();
+          onBucketAdded?.();
+        }}
+      />
     </div>
   );
 };

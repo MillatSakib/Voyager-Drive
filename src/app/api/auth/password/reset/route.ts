@@ -57,7 +57,7 @@ export async function POST(req: NextRequest) {
     // Send security alert email
     await enqueueEmail(user.email, "security_alert", {
       title: "Password Changed",
-      message: "Your Custom Drive password was recently changed. If you did not make this change, contact your administrator immediately.",
+      message: "Your VoyagerDrive password was recently changed. If you did not make this change, contact your administrator immediately.",
       ip,
       time: new Date().toUTCString(),
     });
