@@ -1,4 +1,4 @@
-# Custom Drive — Architecture Decisions Record (ADR)
+# VoyagerDrive — Architecture Decisions Record (ADR)
 
 ## Decision 1: Self-Hosted Node.js Server vs Serverless
 - **Decision**: Deploy as a self-hosted Docker container with Node.js LTS, not serverless (e.g. Vercel).

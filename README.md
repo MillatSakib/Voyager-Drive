@@ -17,7 +17,7 @@ A secure, multi-user, Google-Drive-style cloud platform where every file is spli
 
 ## Honest Limits Note
 
-No system is 100% secure — Custom Drive is designed with defense-in-depth:
+No system is 100% secure — VoyagerDrive is designed with defense-in-depth:
 - "Disable download" for share viewers is a deterrent only (anyone who can view on screen can screenshot or screen-record).
 - The server decrypts files to stream them, so anyone who compromises **both** the application server environment and the database sees plaintext. Cloudflare, or anyone holding only bucket credentials, sees only opaque encrypted fragments.
 
@@ -65,8 +65,8 @@ npm test
 
 Build and run using Docker:
 ```bash
-docker build -t custom-drive .
-docker run -p 3000:3000 --env-file .env.production custom-drive
+docker build -t voyager-drive .
+docker run -p 3000:3000 --env-file .env.production voyager-drive
 ```
 
 For operational backup and disaster recovery runbooks, refer to [`docs/RUNBOOK.md`](docs/RUNBOOK.md).

@@ -10,6 +10,22 @@ import {
   securityAlertTemplate,
 } from "./templates";
 
+function resolveEmailSender(rawFrom: string): string {
+  const trimmed = rawFrom.trim();
+  if (!trimmed) return "VoyagerDrive <no-reply@example.com>";
+  if (/^[^<>\s]+@[^<>\s]+$/.test(trimmed)) {
+    return `VoyagerDrive <${trimmed}>`;
+  }
+  return trimmed.replace(/custom\s*drive/gi, "VoyagerDrive");
+}
+
+function extractEmailParts(formattedFrom: string): { email: string; domain: string } {
+  const match = formattedFrom.match(/<([^<>\s]+@[^<>\s]+)>/);
+  const email = match ? match[1] : formattedFrom;
+  const domain = email.includes("@") ? email.split("@")[1] : "voyagerdrive.local";
+  return { email, domain };
+}
+
 export type EmailTemplateName =
   | "user_invite"
   | "otp"
@@ -93,12 +109,21 @@ export async function processOutbox(): Promise<{ processed: number; sent: number
           throw new Error(`Unknown email template: ${item.template}`);
       }
 
+      const fromAddress = resolveEmailSender(env.SMTP_FROM);
+      const { email: senderEmail, domain: senderDomain } = extractEmailParts(fromAddress);
+
       await transport.sendMail({
-        from: env.SMTP_FROM,
+        from: fromAddress,
+        replyTo: senderEmail,
         to: item.to,
         subject: emailContent.subject,
         text: emailContent.text,
         html: emailContent.html,
+        messageId: `<${item._id.toString()}.${Date.now()}@${senderDomain}>`,
+        headers: {
+          "X-Entity-Ref-ID": item._id.toString(),
+          "X-Auto-Response-Suppress": "OOF, AutoReply",
+        },
       });
 
       await outboxCol.updateOne(
