@@ -5,6 +5,9 @@ import { validateSession } from "@/lib/auth/session";
 import { abortUpload } from "@/lib/storage/pipeline";
 import { okResponse, errorResponse, UnauthorizedError, NotFoundError } from "@/lib/http";
 
+export const maxDuration = 60;
+export const dynamic = "force-dynamic";
+
 export async function GET(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
@@ -14,9 +17,12 @@ export async function GET(
     if (!auth) throw new UnauthorizedError("Not authenticated");
 
     const { id } = await params;
+    if (!ObjectId.isValid(id)) {
+      throw new NotFoundError("Upload session not found or expired");
+    }
     const uploadsCol = await collections.uploads();
     const upload = await uploadsCol.findOne({ _id: new ObjectId(id), userId: auth.user._id });
-    if (!upload) {
+    if (!upload || (upload.expiresAt && new Date(upload.expiresAt) <= new Date())) {
       throw new NotFoundError("Upload session not found or expired");
     }
 

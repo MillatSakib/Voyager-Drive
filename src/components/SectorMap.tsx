@@ -12,6 +12,7 @@ import {
   Wrench,
   AlertTriangle,
   Plus,
+  Trash2,
 } from "lucide-react";
 import { formatBytes } from "@/lib/utils";
 import { AddBucketModal } from "./AddBucketModal";
@@ -45,6 +46,8 @@ export const SectorMap: React.FC<SectorMapProps> = ({ onBucketAdded }) => {
   const [loading, setLoading] = useState(true);
   const [isScanning, setIsScanning] = useState(false);
   const [isHealing, setIsHealing] = useState(false);
+  const [isCleaningUploads, setIsCleaningUploads] = useState(false);
+  const [cleanupNotice, setCleanupNotice] = useState<string | null>(null);
   const [isAddBucketOpen, setIsAddBucketOpen] = useState(false);
   const [hoveredCell, setHoveredCell] = useState<{
     bucketLabel: string;
@@ -71,34 +74,57 @@ export const SectorMap: React.FC<SectorMapProps> = ({ onBucketAdded }) => {
     return () => observer.disconnect();
   }, []);
 
+  const sectorAbortRef = useRef<AbortController | null>(null);
+  const sseRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
+
   const loadSectorMap = async () => {
+    sectorAbortRef.current?.abort();
+    const controller = new AbortController();
+    sectorAbortRef.current = controller;
+
     try {
       setLoading(true);
-      const res = await fetch("/api/admin/sector-map");
+      const res = await fetch("/api/admin/sector-map", { signal: controller.signal });
       const data = await res.json();
-      if (data.ok) {
+      if (!controller.signal.aborted && mountedRef.current && data.ok) {
         setBuckets(data.buckets || []);
       }
     } catch {} finally {
-      setLoading(false);
+      if (sectorAbortRef.current === controller && mountedRef.current) {
+        setLoading(false);
+      }
     }
   };
 
   useEffect(() => {
+    mountedRef.current = true;
     loadSectorMap();
 
-    // Listen to live SSE events
+    // Listen to live SSE events with 250ms debounce to avoid overlapping sector-map floods
     const eventSource = new EventSource("/api/events");
     eventSource.onmessage = (event) => {
       try {
         const payload = JSON.parse(event.data);
         if (["chunk.stored", "chunk.corrupt", "chunk.healed"].includes(payload.type)) {
-          loadSectorMap();
+          if (sseRefreshTimerRef.current) clearTimeout(sseRefreshTimerRef.current);
+          sseRefreshTimerRef.current = setTimeout(() => {
+            loadSectorMap();
+          }, 250);
         }
       } catch {}
     };
+    eventSource.onerror = () => {
+      // Allow clean reconnect handling or close if tab hides; EventSource auto-retries gently
+    };
 
     return () => {
+      mountedRef.current = false;
+      sectorAbortRef.current?.abort();
+      if (sseRefreshTimerRef.current) {
+        clearTimeout(sseRefreshTimerRef.current);
+        sseRefreshTimerRef.current = null;
+      }
       eventSource.close();
     };
   }, []);
@@ -182,6 +208,40 @@ export const SectorMap: React.FC<SectorMapProps> = ({ onBucketAdded }) => {
     }
   };
 
+  const handleCleanupUploads = async () => {
+    setIsCleaningUploads(true);
+    setCleanupNotice(null);
+    try {
+      const res = await fetch("/api/maintenance/cleanup-uploads", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ minIdleMinutes: 5 }),
+      });
+      const data = await res.json();
+      if (res.ok && data.ok) {
+        const cleanedUploads = Number(data.cleaned || 0);
+        const expiredTrash = Number(data.expiredTrashDeleted || 0);
+        if (cleanedUploads > 0 || expiredTrash > 0) {
+          const parts: string[] = [];
+          if (cleanedUploads > 0) {
+            parts.push(`${cleanedUploads} stale upload${cleanedUploads !== 1 ? "s" : ""} (${formatBytes(data.freedBytes || 0)} freed)`);
+          }
+          if (expiredTrash > 0) {
+            parts.push(`${expiredTrash} expired trash item${expiredTrash !== 1 ? "s" : ""}`);
+          }
+          setCleanupNotice(`Cleaned ${parts.join(" and ")}`);
+          await loadSectorMap();
+          onBucketAdded?.();
+        } else {
+          setCleanupNotice("No stale uploads or expired trash found");
+          await loadSectorMap();
+        }
+      }
+    } catch {} finally {
+      setIsCleaningUploads(false);
+    }
+  };
+
   // Compute stats
   const totalCapacity = buckets.reduce((acc, b) => acc + b.capacityBytes, 0);
   const totalUsed = buckets.reduce((acc, b) => acc + b.usedBytes, 0);
@@ -232,8 +292,30 @@ export const SectorMap: React.FC<SectorMapProps> = ({ onBucketAdded }) => {
             <Wrench className={`w-3.5 h-3.5 ${isHealing ? "animate-spin" : ""}`} />
             {isHealing ? "Healing..." : "Self-Heal Cluster"}
           </button>
+          <button
+            onClick={handleCleanupUploads}
+            disabled={isCleaningUploads}
+            title="Remove abandoned incomplete uploads idle for 5+ minutes (automatic sweep runs after 2 hours)"
+            className="px-3.5 sm:px-4 py-2 bg-slate-100 hover:bg-slate-200 dark:bg-zinc-900 dark:hover:bg-zinc-800 border border-slate-200 dark:border-white/10 rounded-xl text-xs font-semibold text-slate-700 dark:text-zinc-200 inline-flex items-center gap-1.5 sm:gap-2 transition-all hover:scale-105 cursor-pointer disabled:opacity-50"
+          >
+            <Trash2 className={`w-3.5 h-3.5 text-rose-500 ${isCleaningUploads ? "animate-pulse" : ""}`} />
+            {isCleaningUploads ? "Cleaning..." : "Clean Stale Uploads"}
+          </button>
         </div>
       </div>
+
+      {cleanupNotice && (
+        <div className="px-4 py-2.5 rounded-2xl bg-slate-100 dark:bg-zinc-900/80 border border-slate-200 dark:border-white/10 text-xs text-slate-700 dark:text-zinc-300 flex items-center justify-between">
+          <span>{cleanupNotice}</span>
+          <button
+            type="button"
+            onClick={() => setCleanupNotice(null)}
+            className="text-slate-400 hover:text-slate-700 dark:hover:text-white text-xs cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* Cluster Stats Strip */}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3 sm:gap-4">
@@ -361,6 +443,7 @@ export const SectorMap: React.FC<SectorMapProps> = ({ onBucketAdded }) => {
                 <canvas
                   ref={(el) => {
                     if (el) canvasRefs.current.set(bucket.id, el);
+                    else canvasRefs.current.delete(bucket.id);
                   }}
                   onMouseMove={(e) => {
                     const rect = e.currentTarget.getBoundingClientRect();

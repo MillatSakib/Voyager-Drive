@@ -108,7 +108,7 @@ export function getInitialTextWrapPreference(): boolean {
 
 let textWrapSyncTimeout: NodeJS.Timeout | null = null;
 
-export function saveTextWrapPreference(isWrapped: boolean) {
+export function saveTextWrapPreference(isWrapped: boolean, syncServer = true) {
   if (typeof window === "undefined") return;
 
   try {
@@ -119,6 +119,8 @@ export function saveTextWrapPreference(isWrapped: boolean) {
       })
     );
   } catch {}
+
+  if (!syncServer) return;
 
   if (textWrapSyncTimeout) clearTimeout(textWrapSyncTimeout);
   textWrapSyncTimeout = setTimeout(async () => {
@@ -134,4 +136,28 @@ export function saveTextWrapPreference(isWrapped: boolean) {
       });
     } catch {}
   }, 400);
+}
+
+export function clearClientMediaSessionState(): void {
+  if (syncTimeout) {
+    clearTimeout(syncTimeout);
+    syncTimeout = null;
+  }
+  if (textWrapSyncTimeout) {
+    clearTimeout(textWrapSyncTimeout);
+    textWrapSyncTimeout = null;
+  }
+  if (typeof window === "undefined") return;
+  try {
+    const keysToDelete: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && (k.startsWith("vid_pos_") || k.startsWith("pos_"))) {
+        keysToDelete.push(k);
+      }
+    }
+    for (const k of keysToDelete) {
+      localStorage.removeItem(k);
+    }
+  } catch {}
 }

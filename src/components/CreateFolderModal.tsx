@@ -30,8 +30,8 @@ export const CreateFolderModal: React.FC<CreateFolderModalProps> = ({
   }, [isOpen]);
 
   useEffect(() => {
+    if (!isOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (!isOpen) return;
       if (e.key === "Escape") onClose();
     };
     window.addEventListener("keydown", handleKeyDown);

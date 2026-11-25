@@ -12,9 +12,13 @@ import {
   setNodeDownloadRestricted,
 } from "@/lib/nodes/repo";
 import { collections } from "@/lib/db";
+import { buildActiveShareMongoFilter } from "@/lib/shares/repo";
 import { logAudit } from "@/lib/audit";
 import { okResponse, errorResponse, UnauthorizedError, NotFoundError } from "@/lib/http";
 import { formatBytes, formatDate } from "@/lib/utils";
+
+export const maxDuration = 60;
+export const dynamic = "force-dynamic";
 
 export async function GET(
   req: NextRequest,
@@ -25,6 +29,7 @@ export async function GET(
     if (!auth) throw new UnauthorizedError("Not authenticated");
 
     const { id } = await params;
+    if (!ObjectId.isValid(id)) throw new NotFoundError("Item not found");
     const node = await getNodeById(id);
     if (!node) throw new NotFoundError("Item not found");
 
@@ -41,7 +46,7 @@ export async function GET(
       const userEmail = auth.user.email.toLowerCase();
       const editShare = await sharesCol.findOne({
         nodeId: { $in: [node._id, ...(node.ancestors || [])] },
-        revokedAt: null,
+        ...buildActiveShareMongoFilter(),
         role: "editor",
         $or: [
           { email: userEmail },
@@ -122,6 +127,7 @@ export async function PATCH(
     if (!auth) throw new UnauthorizedError("Not authenticated");
 
     const { id } = await params;
+    if (!ObjectId.isValid(id)) throw new NotFoundError("Item not found");
     const nodeId = new ObjectId(id);
     const node = await getNodeById(nodeId);
     if (!node) throw new NotFoundError("Item not found");
@@ -154,6 +160,24 @@ export async function PATCH(
       });
     }
 
+    if (parentId !== undefined) {
+      const targetParentId =
+        parentId && parentId !== "null" && parentId !== "root"
+          ? (() => {
+              if (!ObjectId.isValid(parentId)) throw new NotFoundError("Target folder not found");
+              return new ObjectId(parentId);
+            })()
+          : null;
+      updatedNode = await moveNode(nodeId, auth.user._id, targetParentId);
+      await logAudit({
+        actor: { type: "user", id: auth.user._id.toString(), email: auth.user.email },
+        action: "node_move",
+        nodeId,
+        outcome: "ok",
+        meta: { newParentId: targetParentId?.toString() || null },
+      });
+    }
+
     if (name !== undefined) {
       updatedNode = await renameNode(nodeId, auth.user._id, name);
       await logAudit({
@@ -162,20 +186,6 @@ export async function PATCH(
         nodeId,
         outcome: "ok",
         meta: { newName: updatedNode.name },
-      });
-    }
-
-    if (parentId !== undefined) {
-      const targetParentId = parentId && parentId !== "null" && parentId !== "root"
-        ? new ObjectId(parentId)
-        : null;
-      updatedNode = await moveNode(nodeId, auth.user._id, targetParentId);
-      await logAudit({
-        actor: { type: "user", id: auth.user._id.toString(), email: auth.user.email },
-        action: "node_move",
-        nodeId,
-        outcome: "ok",
-        meta: { newParentId: targetParentId?.toString() || null },
       });
     }
 
@@ -222,6 +232,7 @@ export async function DELETE(
     if (!auth) throw new UnauthorizedError("Not authenticated");
 
     const { id } = await params;
+    if (!ObjectId.isValid(id)) throw new NotFoundError("Item not found");
     const nodeId = new ObjectId(id);
     const node = await getNodeById(nodeId);
     if (!node) throw new NotFoundError("Item not found");

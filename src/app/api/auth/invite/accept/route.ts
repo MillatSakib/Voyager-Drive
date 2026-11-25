@@ -43,6 +43,17 @@ export async function POST(req: NextRequest) {
       throw new BadRequestError(policy.error || "Password does not meet requirements");
     }
 
+    // Atomically consume invitation token so concurrent requests cannot activate/login twice
+    const consumedOtp = await otpsCol.findOneAndDelete({
+      _id: otpDoc._id,
+      codeHash: tokenHash,
+      purpose: "invite",
+      expiresAt: { $gt: new Date() },
+    });
+    if (!consumedOtp) {
+      throw new UnauthorizedError("Invitation link is invalid or has expired");
+    }
+
     const passwordHash = await hashPassword(parsed.password);
 
     await usersCol.updateOne(
@@ -57,8 +68,6 @@ export async function POST(req: NextRequest) {
         },
       }
     );
-
-    await otpsCol.deleteOne({ _id: otpDoc._id });
 
     // Login user
     const { token } = await createSession(user, ip, ua, false);

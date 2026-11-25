@@ -22,15 +22,10 @@ export async function POST(
       share.email &&
       loggedInAuth.user.email.toLowerCase() === share.email.toLowerCase();
 
-    // Check existing share session
-    const shareSession = await validateShareSession(share._id);
+    // Check existing share session without bloating DB on cookieless public hits
+    const shareSession = await validateShareSession(share._id, req);
     const isPublicNoAuth = !share.passwordHash && !share.requireOtp;
     const isUnlocked = Boolean(isPublicNoAuth || isOwner || isInvitedUser || shareSession);
-
-    // If unlocked and no share session cookie exists yet, create one
-    if (isUnlocked && !shareSession) {
-      await createShareSession(share._id, isInvitedUser && loggedInAuth ? loggedInAuth.user.email : undefined).catch(() => {});
-    }
 
     if (loggedInAuth && !isOwner) {
       const sharesCol = await collections.shares();

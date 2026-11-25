@@ -131,7 +131,7 @@ export const FileCard: React.FC<FileCardProps> = ({
   const handleDownload = (e: React.MouseEvent) => {
     e.stopPropagation();
     if (file.downloadUrl) {
-      downloadFile(file.downloadUrl, file.name);
+      downloadFile(file.downloadUrl, file.name, file.size);
     }
   };
 

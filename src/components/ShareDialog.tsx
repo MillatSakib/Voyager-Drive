@@ -67,11 +67,11 @@ export const ShareDialog: React.FC<ShareDialogProps> = ({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
 
-  const loadNodePolicy = async () => {
+  const loadNodePolicy = async (signal?: AbortSignal) => {
     try {
-      const res = await fetch(`/api/nodes/${nodeId}`);
+      const res = await fetch(`/api/nodes/${nodeId}`, { signal });
       const data = await res.json();
-      if (res.ok && data.ok && data.node) {
+      if (!signal?.aborted && res.ok && data.ok && data.node) {
         setNodeIsFolder(data.node.type === "folder");
         setNodeDownloadRestricted(Boolean(data.node.downloadRestricted));
         setOwnNodeDownloadRestricted(
@@ -112,11 +112,11 @@ export const ShareDialog: React.FC<ShareDialogProps> = ({
     }
   };
 
-  const loadShares = async () => {
+  const loadShares = async (signal?: AbortSignal) => {
     try {
-      const res = await fetch(`/api/nodes/${nodeId}/shares`);
+      const res = await fetch(`/api/nodes/${nodeId}/shares`, { signal });
       const data = await res.json();
-      if (data.ok) {
+      if (!signal?.aborted && data.ok) {
         setShares(data.shares || []);
         const pub = data.shares.find((s: ShareItem) => s.kind === "public");
         if (pub) {
@@ -132,23 +132,24 @@ export const ShareDialog: React.FC<ShareDialogProps> = ({
     } catch {}
   };
 
-  const loadActivity = async () => {
+  const loadActivity = async (signal?: AbortSignal) => {
     try {
-      const res = await fetch(`/api/nodes/${nodeId}/activity`);
+      const res = await fetch(`/api/nodes/${nodeId}/activity`, { signal });
       const data = await res.json();
-      if (data.ok) {
+      if (!signal?.aborted && data.ok) {
         setActivities(data.activity || []);
       }
     } catch {}
   };
 
   useEffect(() => {
-    if (isOpen) {
-      loadShares();
-      loadNodePolicy();
-      loadActivity();
-      setErrorMsg("");
-    }
+    if (!isOpen) return;
+    const controller = new AbortController();
+    setErrorMsg("");
+    loadShares(controller.signal);
+    loadNodePolicy(controller.signal);
+    loadActivity(controller.signal);
+    return () => controller.abort();
   }, [isOpen, nodeId]);
 
   if (!isOpen) return null;

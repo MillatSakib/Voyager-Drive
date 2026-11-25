@@ -12,8 +12,19 @@ export async function GET(req: NextRequest) {
     }
 
     const sessionsCol = await collections.sessions();
+    const now = new Date();
+    await sessionsCol
+      .deleteMany({
+        userId: auth.user._id,
+        expiresAt: { $lte: now },
+      })
+      .catch(() => {});
+
     const activeSessions = await sessionsCol
-      .find({ userId: auth.user._id })
+      .find({
+        userId: auth.user._id,
+        expiresAt: { $gt: now },
+      })
       .sort({ lastSeenAt: -1 })
       .toArray();
 

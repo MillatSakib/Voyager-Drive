@@ -90,39 +90,48 @@ export async function POST(req: NextRequest) {
       } catch {}
     }
 
-    // 2. Try 6-digit Email OTP (enforce attempt limit)
+    // 2. Try 6-digit Email OTP atomically
     const otpsCol = await collections.otps();
     if (!isCodeValid && /^\d{6}$/.test(cleanCode)) {
       const codeHash = hashToken(cleanCode);
-      const otpDoc = await otpsCol.findOne({
+      const now = new Date();
+      const consumedOtp = await otpsCol.findOneAndDelete({
         userId: user._id,
         purpose: "login_mfa",
-        expiresAt: { $gt: new Date() },
+        codeHash,
+        expiresAt: { $gt: now },
+        attempts: { $lt: 5 },
       });
-      if (otpDoc && (otpDoc.attempts || 0) < 5) {
-        if (otpDoc.codeHash === codeHash) {
-          isCodeValid = true;
-          await otpsCol.deleteOne({ _id: otpDoc._id });
-        } else {
-          const nextAttempts = (otpDoc.attempts || 0) + 1;
-          if (nextAttempts >= 5) {
-            await otpsCol.deleteOne({ _id: otpDoc._id });
-          } else {
-            await otpsCol.updateOne({ _id: otpDoc._id }, { $inc: { attempts: 1 } });
-          }
+      if (consumedOtp) {
+        isCodeValid = true;
+      } else {
+        const incremented = await otpsCol.findOneAndUpdate(
+          {
+            userId: user._id,
+            purpose: "login_mfa",
+            expiresAt: { $gt: now },
+            attempts: { $lt: 5 },
+          },
+          { $inc: { attempts: 1 } },
+          { returnDocument: "after" }
+        );
+        if (incremented && (incremented.attempts || 0) >= 5) {
+          await otpsCol.deleteOne({ _id: incremented._id }).catch(() => {});
         }
       }
     }
 
-    // 3. Try single-use Recovery Code
+    // 3. Try single-use Recovery Code with optimistic concurrency check
     if (!isCodeValid && user.recoveryCodeHashes && user.recoveryCodeHashes.length > 0) {
       const recRes = verifyRecoveryCode(cleanCode, user.recoveryCodeHashes);
       if (recRes.valid) {
-        isCodeValid = true;
-        await usersCol.updateOne(
-          { _id: user._id },
+        const updRes = await usersCol.updateOne(
+          { _id: user._id, recoveryCodeHashes: user.recoveryCodeHashes },
           { $set: { recoveryCodeHashes: recRes.remainingHashes } }
         );
+        if (updRes.modifiedCount === 1) {
+          isCodeValid = true;
+        }
       }
     }
 

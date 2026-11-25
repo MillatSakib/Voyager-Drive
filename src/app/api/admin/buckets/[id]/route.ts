@@ -53,7 +53,9 @@ export async function PATCH(
       update.capacityBytes = capacityBytes;
     }
 
-    await bucketsCol.updateOne({ _id: bucketId }, { $set: update });
+    if (Object.keys(update).length > 0) {
+      await bucketsCol.updateOne({ _id: bucketId }, { $set: update });
+    }
 
     await logAudit({
       actor: { type: "user", id: auth.user._id.toString(), email: auth.user.email },

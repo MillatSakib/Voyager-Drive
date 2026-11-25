@@ -2,6 +2,7 @@
 
 import React, { useState, useRef, useEffect, useCallback } from "react";
 import { useProtectedStreamUrl } from "@/lib/useProtectedStreamUrl";
+import { downloadFile } from "@/lib/utils";
 import {
   ZoomIn,
   ZoomOut,
@@ -23,6 +24,7 @@ import {
 interface ImageViewerProps {
   src: string;
   filename: string;
+  fileSize?: number;
   downloadUrl?: string;
   allowDownload?: boolean;
   streamTicketUrl?: string;
@@ -105,6 +107,7 @@ function sanitizeSvgToBlobUrl(rawText: string): string | null {
 export const ImageViewer: React.FC<ImageViewerProps> = ({
   src,
   filename,
+  fileSize,
   downloadUrl,
   allowDownload,
   streamTicketUrl,
@@ -132,19 +135,33 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
   const [hasError, setHasError] = useState(false);
   const [svgBlobUrl, setSvgBlobUrl] = useState<string | null>(null);
   const [bgMode, setBgMode] = useState<"dark" | "checker" | "light">("dark");
+  const mountedRef = useRef(true);
+  const svgFetchAbortRef = useRef<AbortController | null>(null);
+  const activeSrcRef = useRef(src);
 
   const isSvg = filename.toLowerCase().endsWith(".svg") || filename.includes(".svg?");
 
   // Reset transforms on src change
-  const handleReset = () => {
+  const handleReset = useCallback(() => {
     setZoom(1);
     setRotation(0);
     setFlipH(false);
     setFlipV(false);
     setPan({ x: 0, y: 0 });
-  };
+  }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      svgFetchAbortRef.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    activeSrcRef.current = src;
+    svgFetchAbortRef.current?.abort();
+    svgFetchAbortRef.current = null;
     setIsLoading(true);
     setHasError(false);
     setSvgBlobUrl((prev) => {
@@ -152,7 +169,7 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
       return null;
     });
     handleReset();
-  }, [src]);
+  }, [src, handleReset]);
 
   useEffect(() => {
     if (ticketError) {
@@ -252,12 +269,31 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
   // Image load error fallback handler
   const handleImageError = async () => {
     if (isSvg && !svgBlobUrl && resolvedSrc) {
+      const targetSrc = src;
+      svgFetchAbortRef.current?.abort();
+      const abortController = new AbortController();
+      svgFetchAbortRef.current = abortController;
       try {
-        const res = await fetch(resolvedSrc);
+        const res = await fetch(resolvedSrc, { signal: abortController.signal });
         if (res.ok) {
           const text = await res.text();
+          if (
+            !mountedRef.current ||
+            abortController.signal.aborted ||
+            activeSrcRef.current !== targetSrc
+          ) {
+            return;
+          }
           const safeBlobUrl = sanitizeSvgToBlobUrl(text);
           if (safeBlobUrl) {
+            if (
+              !mountedRef.current ||
+              abortController.signal.aborted ||
+              activeSrcRef.current !== targetSrc
+            ) {
+              URL.revokeObjectURL(safeBlobUrl);
+              return;
+            }
             setSvgBlobUrl((prev) => {
               if (prev) URL.revokeObjectURL(prev);
               return safeBlobUrl;
@@ -266,10 +302,16 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
             return;
           }
         }
-      } catch {}
+      } catch (err: any) {
+        if (err?.name === "AbortError" || abortController.signal.aborted) {
+          return;
+        }
+      }
     }
-    setIsLoading(false);
-    setHasError(true);
+    if (mountedRef.current) {
+      setIsLoading(false);
+      setHasError(true);
+    }
   };
 
   // Background style based on bgMode
@@ -430,14 +472,14 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
               <span>Retry</span>
             </button>
             {canDownload && downloadUrl && (
-              <a
-                href={downloadUrl}
-                download={filename}
+              <button
+                type="button"
+                onClick={() => downloadFile(downloadUrl, filename, fileSize)}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-red-600 hover:bg-red-500 text-white transition-colors shadow-lg shadow-red-600/30 cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5" />
                 <span>Download File</span>
-              </a>
+              </button>
             )}
           </div>
         </div>

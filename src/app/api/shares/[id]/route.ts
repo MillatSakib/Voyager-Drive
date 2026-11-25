@@ -59,6 +59,14 @@ export async function DELETE(
     if (!share) throw new NotFoundError("Share not found");
 
     await sharesCol.updateOne({ _id: shareId }, { $set: { revokedAt: new Date() } });
+    const [shareSessionsCol, otpsCol] = await Promise.all([
+      collections.shareSessions(),
+      collections.otps(),
+    ]);
+    await Promise.all([
+      shareSessionsCol.deleteMany({ shareId }),
+      otpsCol.deleteMany({ shareId }),
+    ]).catch(() => {});
 
     await logAudit({
       actor: { type: "user", id: auth.user._id.toString(), email: auth.user.email },

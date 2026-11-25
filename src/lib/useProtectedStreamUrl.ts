@@ -47,9 +47,15 @@ export function useProtectedStreamUrl(options: {
     retryKey = 0,
   } = options;
 
-  const [resolvedSrc, setResolvedSrc] = useState<string | null>(
-    enabled && allowDownload && src ? src : null
-  );
+  const [state, setState] = useState<{
+    url: string | null;
+    forSrc: string;
+    forAllowDownload: boolean;
+  }>({
+    url: enabled && allowDownload && src ? src : null,
+    forSrc: src,
+    forAllowDownload: allowDownload,
+  });
   const [error, setError] = useState<string | null>(null);
   const [isResolving, setIsResolving] = useState<boolean>(
     Boolean(enabled && !allowDownload && src)
@@ -57,14 +63,14 @@ export function useProtectedStreamUrl(options: {
 
   useEffect(() => {
     if (!enabled || !src) {
-      setResolvedSrc(null);
+      setState({ url: null, forSrc: src, forAllowDownload: allowDownload });
       setError(null);
       setIsResolving(false);
       return;
     }
 
     if (allowDownload) {
-      setResolvedSrc(src);
+      setState({ url: src, forSrc: src, forAllowDownload: true });
       setError(null);
       setIsResolving(false);
       return;
@@ -72,14 +78,14 @@ export function useProtectedStreamUrl(options: {
 
     let active = true;
     const controller = new AbortController();
-    setResolvedSrc(null);
+    setState({ url: null, forSrc: src, forAllowDownload: false });
     setError(null);
     setIsResolving(true);
 
     fetchProtectedStreamUrl(src, false, streamTicketUrl, controller.signal)
       .then((url) => {
         if (!active) return;
-        setResolvedSrc(url);
+        setState({ url, forSrc: src, forAllowDownload: false });
         setIsResolving(false);
       })
       .catch((err) => {
@@ -94,5 +100,14 @@ export function useProtectedStreamUrl(options: {
     };
   }, [src, allowDownload, streamTicketUrl, enabled, retryKey]);
 
-  return { resolvedSrc, error, isResolving };
+  const synchronizedSrc =
+    !enabled || !src
+      ? null
+      : allowDownload
+        ? src
+        : state.forSrc === src && !state.forAllowDownload
+          ? state.url
+          : null;
+
+  return { resolvedSrc: synchronizedSrc, error, isResolving };
 }

@@ -6,6 +6,9 @@ import { env } from "@/lib/env";
 import { reconcileClusterStorage } from "@/lib/storage/allocator";
 import { okResponse, errorResponse, UnauthorizedError } from "@/lib/http";
 
+export const maxDuration = 60;
+export const dynamic = "force-dynamic";
+
 export async function GET(req: NextRequest) {
   try {
     const auth = await validateSession(req);

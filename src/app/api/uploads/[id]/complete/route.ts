@@ -6,6 +6,9 @@ import { logAudit } from "@/lib/audit";
 import { okResponse, errorResponse, UnauthorizedError } from "@/lib/http";
 import { formatBytes, formatDate } from "@/lib/utils";
 
+export const maxDuration = 60;
+export const dynamic = "force-dynamic";
+
 export async function POST(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }

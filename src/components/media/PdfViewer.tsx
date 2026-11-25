@@ -24,6 +24,7 @@ import { useProtectedStreamUrl } from "@/lib/useProtectedStreamUrl";
 interface PdfViewerProps {
   src: string;
   filename: string;
+  fileSize?: number;
   downloadUrl?: string;
   allowDownload?: boolean;
   streamTicketUrl?: string;
@@ -125,6 +126,7 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
 
     let cancelled = false;
     let activeTask: any = null;
+    let loadedPageObj: any = null;
 
     cancelCurrentRenderRef.current = () => {
       cancelled = true;
@@ -142,7 +144,11 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
 
       try {
         const pageObj = await pdfDoc.getPage(pageNumber);
-        if (cancelled) return;
+        if (cancelled) {
+          pageObj?.cleanup?.();
+          return;
+        }
+        loadedPageObj = pageObj;
 
         // Capture accurate unrotated size if this page differs from page 1 (e.g. landscape vs portrait)
         const rawViewport = pageObj.getViewport({ scale: 1, rotation: 0 });
@@ -191,6 +197,9 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
 
     return () => {
       cancelCurrentRenderRef.current?.();
+      try {
+        loadedPageObj?.cleanup?.();
+      } catch {}
     };
   }, [pdfDoc, pageNumber, zoom, rotation, isNearViewport]);
 
@@ -217,6 +226,7 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
 export const PdfViewer: React.FC<PdfViewerProps> = ({
   src,
   filename,
+  fileSize,
   downloadUrl,
   allowDownload,
   streamTicketUrl,
@@ -287,6 +297,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   useEffect(() => {
     let active = true;
     let loadedDoc: any = null;
+    let activeLoadingTask: any = null;
 
     setIsLoading(true);
     setLoadError(null);
@@ -317,6 +328,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
           withCredentials: true,
           isEvalSupported: false,
         });
+        activeLoadingTask = loadingTask;
         return loadingTask.promise;
       })
       .then(async (doc) => {
@@ -364,6 +376,9 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
 
     return () => {
       active = false;
+      try {
+        activeLoadingTask?.destroy?.();
+      } catch {}
       try {
         loadedDoc?.destroy?.();
       } catch {}
@@ -685,7 +700,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
 
           {safeDownloadUrl && (
             <button
-              onClick={() => downloadFile(safeDownloadUrl, filename)}
+              onClick={() => downloadFile(safeDownloadUrl, filename, fileSize)}
               className="p-1.5 sm:p-2 rounded-xl text-slate-300 hover:text-white hover:bg-white/10 transition-colors cursor-pointer border border-transparent hover:border-white/10"
               title="Download PDF"
             >
@@ -764,7 +779,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
                     Open Tab
                   </a>
                   <button
-                    onClick={() => downloadFile(safeDownloadUrl, filename)}
+                    onClick={() => downloadFile(safeDownloadUrl, filename, fileSize)}
                     className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 text-white text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
                   >
                     <Download className="w-3.5 h-3.5" />

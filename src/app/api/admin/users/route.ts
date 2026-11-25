@@ -66,9 +66,23 @@ export async function POST(req: NextRequest) {
     const { email, name, role } = inviteSchema.parse(body);
 
     const usersCol = await collections.users();
+    const otpsCol = await collections.otps();
     const existing = await usersCol.findOne({ email });
     if (existing) {
-      throw new ConflictError("User with this email already exists");
+      if (existing.status === "invited") {
+        const activeInvite = await otpsCol.findOne({
+          email,
+          purpose: "invite",
+          expiresAt: { $gt: new Date() },
+        });
+        if (!activeInvite) {
+          await usersCol.deleteOne({ _id: existing._id, status: "invited" });
+        } else {
+          throw new ConflictError("An active invitation is already pending for this email");
+        }
+      } else {
+        throw new ConflictError("User with this email already exists");
+      }
     }
 
     const userId = new ObjectId();
@@ -89,7 +103,6 @@ export async function POST(req: NextRequest) {
     const tokenHash = hashToken(inviteToken);
     const expiresAt = new Date(Date.now() + 48 * 3600 * 1000);
 
-    const otpsCol = await collections.otps();
     const otpDoc: OtpDoc = {
       _id: new ObjectId(),
       purpose: "invite",

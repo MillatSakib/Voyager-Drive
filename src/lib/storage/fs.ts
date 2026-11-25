@@ -1,6 +1,7 @@
+import crypto from "crypto";
 import fs from "fs/promises";
 import path from "path";
-import { ChunkStore, BucketRef } from "./ChunkStore";
+import { ChunkStore, BucketRef, StoredObjectSummary } from "./ChunkStore";
 
 export class FsChunkStore implements ChunkStore {
   private baseDir: string;
@@ -39,16 +40,51 @@ export class FsChunkStore implements ChunkStore {
     const p = this.getObjectPath(bucket._id, key);
     try {
       await fs.unlink(p);
-    } catch {}
+    } catch (err: unknown) {
+      if ((err as { code?: string } | null)?.code === "ENOENT") {
+        return;
+      }
+      throw err;
+    }
+  }
+
+  async list(bucket: BucketRef): Promise<StoredObjectSummary[]> {
+    const dir = path.join(this.baseDir, bucket._id);
+    try {
+      const entries = await fs.readdir(dir, { withFileTypes: true });
+      const items: StoredObjectSummary[] = [];
+      for (const entry of entries) {
+        if (!entry.isFile()) continue;
+        const stat = await fs.stat(path.join(dir, entry.name)).catch(() => null);
+        if (!stat) continue;
+        const restoredKey = entry.name.startsWith("v1_") ? `v1/${entry.name.slice(3)}` : entry.name;
+        items.push({
+          key: restoredKey,
+          size: stat.size,
+          lastModified: stat.mtime,
+        });
+      }
+      return items;
+    } catch (err: unknown) {
+      if ((err as { code?: string } | null)?.code === "ENOENT") {
+        return [];
+      }
+      throw err;
+    }
   }
 
   async probe(bucket: BucketRef): Promise<{ ok: boolean; ms: number }> {
     const start = Date.now();
-    const testKey = `probe_${Date.now()}`;
+    const testKey = `_probe_${crypto.randomBytes(8).toString("hex")}`;
     const testBuf = Buffer.from("probe");
-    await this.put(bucket, testKey, testBuf);
-    await this.get(bucket, testKey);
-    await this.delete(bucket, testKey);
-    return { ok: true, ms: Date.now() - start };
+    try {
+      await this.put(bucket, testKey, testBuf);
+      await this.get(bucket, testKey);
+      return { ok: true, ms: Date.now() - start };
+    } catch {
+      return { ok: false, ms: Date.now() - start };
+    } finally {
+      await this.delete(bucket, testKey).catch(() => {});
+    }
   }
 }

@@ -89,14 +89,6 @@ export async function GET(
       node
     );
 
-    // Increment share view / download count
-    const sharesCol = await collections.shares();
-    if (disposition === "attachment") {
-      await sharesCol.updateOne({ _id: share._id }, { $inc: { downloadCount: 1 } });
-    } else {
-      await sharesCol.updateOne({ _id: share._id }, { $inc: { viewCount: 1 } });
-    }
-
     let effectiveMime = node.mime;
     if (!effectiveMime || effectiveMime === "application/octet-stream") {
       effectiveMime = getMimeTypeFromFilename(node.name, node.mime);
@@ -161,6 +153,7 @@ export async function GET(
     );
     headers.set("Cross-Origin-Resource-Policy", "same-origin");
     headers.set("Accept-Ranges", "bytes");
+    headers.set("X-File-Size", node.size.toString());
     headers.set("Referrer-Policy", "no-referrer");
     headers.set("X-Robots-Tag", "noindex, nofollow");
 
@@ -181,6 +174,18 @@ export async function GET(
     }
 
     const parsedRange = parseRange(rangeHeader, node.size);
+
+    // Increment share counters only after authorization, restriction, and Range checks succeed,
+    // and count partial ranges only once at start offset 0 so seeking does not exhaust limits.
+    const shouldCountTransfer = !parsedRange || parsedRange.start === 0;
+    if (shouldCountTransfer) {
+      const sharesCol = await collections.shares();
+      if (effectiveDisposition === "attachment") {
+        await sharesCol.updateOne({ _id: share._id }, { $inc: { downloadCount: 1 } });
+      } else {
+        await sharesCol.updateOne({ _id: share._id }, { $inc: { viewCount: 1 } });
+      }
+    }
 
     if (parsedRange) {
       const start = parsedRange.start;

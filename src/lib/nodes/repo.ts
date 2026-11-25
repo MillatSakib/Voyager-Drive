@@ -9,8 +9,15 @@ import {
   reserveChunkStorage,
   commitChunkStorage,
   releaseChunkStorage,
-  freeCommittedChunkStorage,
 } from "../storage/allocator";
+import {
+  deleteChunkCopiesAndDoc,
+  deleteStoredCopyOrQueueOrphan,
+  toBucketRef,
+} from "../storage/cleanup";
+import { buildActiveShareMongoFilter, isShareCurrentlyActive } from "../shares/repo";
+import { chunkCache } from "../stream/cache";
+import { env } from "../env";
 import { generateDek, wrapDek, unwrapDek } from "../crypto/dek";
 import { encryptChunk, decryptChunk } from "../crypto/chunkcrypt";
 
@@ -77,6 +84,9 @@ export async function listNodes(filter: ListNodesFilter): Promise<NodeDoc[]> {
 }
 
 export async function getNodeById(nodeId: ObjectId | string): Promise<NodeDoc | null> {
+  if (typeof nodeId === "string" && !ObjectId.isValid(nodeId)) {
+    return null;
+  }
   const _id = typeof nodeId === "string" ? new ObjectId(nodeId) : nodeId;
   const nodesCol = await collections.nodes();
   return await nodesCol.findOne({ _id });
@@ -100,41 +110,51 @@ export async function createFolderNode(
     ancestors = [...parentNode.ancestors, parentId];
   }
 
-  // Ensure unique name within parent folder
-  const siblings = await nodesCol
-    .find({ ownerId, parentId, status: { $in: ["uploading", "ready"] } })
-    .project({ nameLower: 1 })
-    .toArray();
-  const existingNames = new Set(siblings.map((s) => s.nameLower));
-  const uniqueName = generateUniqueSuffix(safeName, existingNames);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const siblings = await nodesCol
+      .find({ ownerId, parentId, status: { $in: ["uploading", "ready"] } })
+      .project({ nameLower: 1 })
+      .toArray();
+    const existingNames = new Set(siblings.map((s) => s.nameLower));
+    const uniqueName = generateUniqueSuffix(safeName, existingNames);
 
-  const folder: NodeDoc = {
-    _id: new ObjectId(),
-    ownerId,
-    type: "folder",
-    name: uniqueName,
-    nameLower: uniqueName.toLowerCase(),
-    parentId,
-    ancestors,
-    status: "ready",
-    size: 0,
-    mime: "application/x-directory",
-    category: "folder",
-    chunkCount: 0,
-    protection: "standard",
-    health: "ok",
-    createdAt: new Date(),
-    updatedAt: new Date(),
-    lastAccessedAt: new Date(),
-  };
+    const folder: NodeDoc = {
+      _id: new ObjectId(),
+      ownerId,
+      type: "folder",
+      name: uniqueName,
+      nameLower: uniqueName.toLowerCase(),
+      parentId,
+      ancestors,
+      status: "ready",
+      size: 0,
+      mime: "application/x-directory",
+      category: "folder",
+      chunkCount: 0,
+      protection: "standard",
+      health: "ok",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      lastAccessedAt: new Date(),
+    };
 
-  await nodesCol.insertOne(folder);
-  return folder;
+    try {
+      await nodesCol.insertOne(folder);
+      return folder;
+    } catch (err: unknown) {
+      if ((err as { code?: number } | null)?.code === 11000 && attempt < 2) {
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  throw new ConflictError("Failed to create folder due to concurrent naming conflict");
 }
 
 export async function renameNode(nodeId: ObjectId, ownerId: ObjectId, newName: string): Promise<NodeDoc> {
   const nodesCol = await collections.nodes();
-  const node = await nodesCol.findOne({ _id: nodeId, ownerId });
+  const node = await nodesCol.findOne({ _id: nodeId, ownerId, status: "ready" });
   if (!node) throw new NotFoundError("Item not found");
 
   const safeName = sanitizeNodeName(newName);
@@ -146,22 +166,31 @@ export async function renameNode(nodeId: ObjectId, ownerId: ObjectId, newName: s
     return node;
   }
 
-  // Ensure unique name in parent folder
-  const siblings = await nodesCol
-    .find({ _id: { $ne: nodeId }, ownerId, parentId: node.parentId, status: { $in: ["uploading", "ready"] } })
-    .project({ nameLower: 1 })
-    .toArray();
-  const existingNames = new Set(siblings.map((s) => s.nameLower));
-  const uniqueName = generateUniqueSuffix(safeName, existingNames);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const siblings = await nodesCol
+      .find({ _id: { $ne: nodeId }, ownerId, parentId: node.parentId, status: { $in: ["uploading", "ready"] } })
+      .project({ nameLower: 1 })
+      .toArray();
+    const existingNames = new Set(siblings.map((s) => s.nameLower));
+    const uniqueName = generateUniqueSuffix(safeName, existingNames);
 
-  await nodesCol.updateOne(
-    { _id: nodeId },
-    { $set: { name: uniqueName, nameLower: uniqueName.toLowerCase(), updatedAt: new Date() } }
-  );
+    try {
+      await nodesCol.updateOne(
+        { _id: nodeId, status: "ready" },
+        { $set: { name: uniqueName, nameLower: uniqueName.toLowerCase(), updatedAt: new Date() } }
+      );
+      node.name = uniqueName;
+      node.nameLower = uniqueName.toLowerCase();
+      return node;
+    } catch (err: unknown) {
+      if ((err as { code?: number } | null)?.code === 11000 && attempt < 2) {
+        continue;
+      }
+      throw new ConflictError("An item with this name already exists in the folder");
+    }
+  }
 
-  node.name = uniqueName;
-  node.nameLower = uniqueName.toLowerCase();
-  return node;
+  throw new ConflictError("An item with this name already exists in the folder");
 }
 
 export async function moveNode(
@@ -170,7 +199,7 @@ export async function moveNode(
   newParentId: ObjectId | null
 ): Promise<NodeDoc> {
   const nodesCol = await collections.nodes();
-  const node = await nodesCol.findOne({ _id: nodeId, ownerId });
+  const node = await nodesCol.findOne({ _id: nodeId, ownerId, status: "ready" });
   if (!node) throw new NotFoundError("Item not found");
 
   // Cannot move into itself
@@ -195,18 +224,27 @@ export async function moveNode(
 
   const oldAncestors = node.ancestors;
 
-  // Update target node
-  await nodesCol.updateOne(
-    { _id: nodeId },
-    { $set: { parentId: newParentId, ancestors: newAncestors, updatedAt: new Date() } }
-  );
+  // Update target node atomically handling duplicate names cleanly
+  try {
+    await nodesCol.updateOne(
+      { _id: nodeId, ownerId, status: "ready" },
+      { $set: { parentId: newParentId, ancestors: newAncestors, updatedAt: new Date() } }
+    );
+  } catch (err: unknown) {
+    if ((err as { code?: number } | null)?.code === 11000) {
+      throw new ConflictError("An item with this name already exists in the destination folder");
+    }
+    throw err;
+  }
 
-  // If node is a folder, update ancestors for all descendants atomically
+  // If node is a folder, update ancestors for all descendants in shallow-to-deep order
   if (node.type === "folder") {
     const descendants = await nodesCol.find({ ancestors: nodeId, ownerId }).toArray();
+    descendants.sort((a, b) => a.ancestors.length - b.ancestors.length);
     for (const desc of descendants) {
-      // Replace prefix of ancestors
-      const relativeAncestors = desc.ancestors.slice(oldAncestors.length + 1);
+      const idx = desc.ancestors.findIndex((a) => a.equals(nodeId));
+      const relativeAncestors =
+        idx !== -1 ? desc.ancestors.slice(idx + 1) : desc.ancestors.slice(oldAncestors.length + 1);
       const updatedDescAncestors = [...newAncestors, nodeId, ...relativeAncestors];
       await nodesCol.updateOne({ _id: desc._id, ownerId }, { $set: { ancestors: updatedDescAncestors } });
     }
@@ -219,16 +257,22 @@ export async function moveNode(
 
 export async function trashNode(nodeId: ObjectId, ownerId: ObjectId): Promise<void> {
   const nodesCol = await collections.nodes();
-  const node = await nodesCol.findOne({ _id: nodeId, ownerId });
-  if (!node) throw new NotFoundError("Item not found");
-
   const now = new Date();
-  await nodesCol.updateOne(
-    { _id: nodeId, ownerId },
-    { $set: { status: "trashed", trashedAt: now, trashRootId: nodeId } }
+  const node = await nodesCol.findOneAndUpdate(
+    { _id: nodeId, ownerId, status: "ready" },
+    { $set: { status: "trashed", trashedAt: now, trashRootId: nodeId } },
+    { returnDocument: "before" }
   );
 
-  // If folder, mark all descendants as trashed
+  if (!node) {
+    const existing = await nodesCol.findOne({ _id: nodeId, ownerId });
+    if (!existing || existing.status === "deleting" || existing.status === "uploading") {
+      throw new NotFoundError("Item not found");
+    }
+    return; // Already trashed
+  }
+
+  // If folder, mark all currently ready descendants as trashed (preserving previously trashed children's roots)
   if (node.type === "folder") {
     await nodesCol.updateMany(
       { ancestors: nodeId, ownerId, status: "ready" },
@@ -255,25 +299,65 @@ export async function restoreNode(nodeId: ObjectId, ownerId: ObjectId): Promise<
     }
   }
 
-  await nodesCol.updateOne(
-    { _id: nodeId, ownerId },
-    {
-      $set: {
-        status: "ready",
-        trashedAt: null,
-        trashRootId: null,
-        parentId: targetParentId,
-        ancestors: targetAncestors,
-      },
+  let restoredName = node.name;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      await nodesCol.updateOne(
+        { _id: nodeId, ownerId, status: "trashed" },
+        {
+          $set: {
+            status: "ready",
+            trashedAt: null,
+            trashRootId: null,
+            parentId: targetParentId,
+            ancestors: targetAncestors,
+            name: restoredName,
+            nameLower: restoredName.toLowerCase(),
+            updatedAt: new Date(),
+          },
+        }
+      );
+      break;
+    } catch (err: unknown) {
+      if ((err as { code?: number } | null)?.code === 11000 && attempt < 2) {
+        const siblings = await nodesCol
+          .find({
+            _id: { $ne: nodeId },
+            ownerId,
+            parentId: targetParentId,
+            status: { $in: ["uploading", "ready"] },
+          })
+          .project({ nameLower: 1 })
+          .toArray();
+        const existingNames = new Set(siblings.map((s) => s.nameLower));
+        restoredName = generateUniqueSuffix(node.name, existingNames);
+        continue;
+      }
+      throw err;
     }
-  );
+  }
 
-  // Restore descendants
+  // Restore ALL trashed descendants inside this folder and rewrite their ancestors chain cleanly
   if (node.type === "folder") {
-    await nodesCol.updateMany(
-      { trashRootId: nodeId, ownerId },
-      { $set: { status: "ready", trashedAt: null, trashRootId: null } }
-    );
+    const descendants = await nodesCol
+      .find({ ancestors: nodeId, ownerId, status: "trashed" })
+      .toArray();
+    for (const desc of descendants) {
+      const idx = desc.ancestors.findIndex((a) => a.equals(nodeId));
+      const relative = idx !== -1 ? desc.ancestors.slice(idx + 1) : [];
+      const updatedAncestors = [...targetAncestors, nodeId, ...relative];
+      await nodesCol.updateOne(
+        { _id: desc._id, ownerId, status: "trashed" },
+        {
+          $set: {
+            status: "ready",
+            trashedAt: null,
+            trashRootId: null,
+            ancestors: updatedAncestors,
+          },
+        }
+      );
+    }
   }
 }
 
@@ -284,8 +368,45 @@ async function purgeNodesPermanently(
 ): Promise<number> {
   if (targetNodes.length === 0) return 0;
 
-  const allNodeIds = targetNodes.map((n) => n._id);
-  const nodeTypeMap = new Map(targetNodes.map((n) => [n._id.toString(), n.type]));
+  // Claim target nodes atomically using cleanupLeaseUntil so concurrent purges never double-free
+  const nodesCol = await collections.nodes();
+  const now = new Date();
+  const leaseUntil = new Date(now.getTime() + 60_000);
+  const claimedNodes: Array<{ _id: ObjectId; type: "file" | "folder" }> = [];
+
+  for (const target of targetNodes) {
+    const claimed = await nodesCol.findOneAndUpdate(
+      {
+        _id: target._id,
+        $or: [
+          { status: { $ne: "deleting" } },
+          { cleanupLeaseUntil: { $lte: now } },
+          { cleanupLeaseUntil: { $exists: false } },
+        ],
+      },
+      {
+        $set: {
+          status: "deleting",
+          cleanupLeaseUntil: leaseUntil,
+          updatedAt: now,
+        },
+      },
+      { returnDocument: "before", projection: { _id: 1, type: 1 } }
+    );
+    if (claimed) {
+      claimedNodes.push({ _id: claimed._id, type: claimed.type });
+    }
+  }
+
+  if (claimedNodes.length === 0) return 0;
+
+  const allNodeIds = claimedNodes.map((n) => n._id);
+  const nodeTypeMap = new Map(claimedNodes.map((n) => [n._id.toString(), n.type]));
+
+  // Evict decrypted plaintext chunks for deleted files
+  for (const id of allNodeIds) {
+    chunkCache.deleteByFileId(id.toString());
+  }
 
   // 1. Record minimal tombstones for active links, then permanently delete shares & share sessions
   const sharesCol = await collections.shares();
@@ -299,14 +420,14 @@ async function purgeNodesPermanently(
 
   const activeShares = shares.filter((s) => !s.revokedAt && s.tokenHash);
   if (activeShares.length > 0) {
-    const now = new Date();
-    const expiresAt = new Date(now.getTime() + DELETED_SHARE_TOMBSTONE_MS);
+    const tombNow = new Date();
+    const expiresAt = new Date(tombNow.getTime() + DELETED_SHARE_TOMBSTONE_MS);
     await deletedSharesCol.insertMany(
       activeShares.map((s) => ({
         _id: new ObjectId(),
         tokenHash: s.tokenHash,
         itemType: nodeTypeMap.get(s.nodeId.toString()) || "file",
-        deletedAt: now,
+        deletedAt: tombNow,
         expiresAt,
       }))
     );
@@ -321,43 +442,90 @@ async function purgeNodesPermanently(
   const starsCol = await collections.stars();
   await starsCol.deleteMany({ nodeId: { $in: allNodeIds } });
 
-  // 3. Delete physical chunk objects and release bucket capacity
+  // 3. Delete physical chunk objects and release bucket capacity safely
   const chunksCol = await collections.chunks();
-  const bucketsCol = await collections.buckets();
   const chunks = await chunksCol.find({ fileId: { $in: allNodeIds } }).toArray();
+  const failedFileIds = new Set<string>();
 
-  const store = getChunkStore();
   for (const chunk of chunks) {
-    for (const copy of chunk.copies) {
-      try {
-        const bucket = await bucketsCol.findOne({ _id: copy.bucketId });
-        if (bucket) {
-          await store.delete(
-            {
-              _id: bucket._id.toString(),
-              cloudAccountId: bucket.cloudAccountId,
-              bucketName: bucket.bucketName,
-              endpoint: bucket.endpoint,
-              credsEnc: bucket.credsEnc,
-            },
-            copy.objectKey
-          ).catch(() => {});
-        }
-        await freeCommittedChunkStorage(copy.bucketId, chunk.cipherSize, copy.slot).catch(() => {});
-      } catch {}
+    const res = await deleteChunkCopiesAndDoc(chunk);
+    if (!res.deleted) {
+      failedFileIds.add(chunk.fileId.toString());
     }
   }
-  await chunksCol.deleteMany({ fileId: { $in: allNodeIds } });
 
   // 4. Delete pending upload sessions
   const uploadsCol = await collections.uploads();
   await uploadsCol.deleteMany({ nodeId: { $in: allNodeIds } });
 
-  // 5. Delete nodes from database completely
-  const nodesCol = await collections.nodes();
-  const delRes = await nodesCol.deleteMany({ _id: { $in: allNodeIds } });
+  // Release lease on any failed nodes so next sweep retries cleanly without starvation
+  if (failedFileIds.size > 0) {
+    const failedObjIds = Array.from(failedFileIds).map((id) => new ObjectId(id));
+    await nodesCol
+      .updateMany(
+        { _id: { $in: failedObjIds } },
+        { $unset: { cleanupLeaseUntil: "" }, $inc: { cleanupRetryCount: 1 } }
+      )
+      .catch(() => {});
+  }
 
+  // 5. Delete nodes whose chunks were all removed
+  const completedNodeIds = allNodeIds.filter((id) => !failedFileIds.has(id.toString()));
+  if (completedNodeIds.length === 0) {
+    return 0;
+  }
+  const delRes = await nodesCol.deleteMany({ _id: { $in: completedNodeIds } });
   return delRes.deletedCount;
+}
+
+export async function cleanupExpiredTrash(options: {
+  ownerId?: ObjectId;
+  maxAgeDays?: number;
+  limit?: number;
+} = {}): Promise<{ scanned: number; deletedCount: number }> {
+  const nodesCol = await collections.nodes();
+  const retentionDays = options.maxAgeDays ?? env.TRASH_RETENTION_DAYS;
+  const cutoff = new Date(Date.now() - retentionDays * 86400_000);
+  const limit = Math.max(1, Math.min(options.limit ?? 25, 100));
+
+  const expiredNodes = await nodesCol
+    .find({
+      ...(options.ownerId ? { ownerId: options.ownerId } : {}),
+      status: "trashed",
+      trashedAt: { $lte: cutoff },
+    })
+    .project<Pick<NodeDoc, "_id" | "type">>({ _id: 1, type: 1 })
+    .sort({ type: 1, trashedAt: 1 })
+    .limit(limit)
+    .toArray();
+
+  if (expiredNodes.length === 0) {
+    return { scanned: 0, deletedCount: 0 };
+  }
+
+  // Expand any expired folders to purge all descendants (including any orphaned ready/uploading children)
+  const expandedMap = new Map<string, { _id: ObjectId; type: "file" | "folder" }>();
+  const expiredFolderIds: ObjectId[] = [];
+  for (const n of expiredNodes) {
+    expandedMap.set(n._id.toString(), { _id: n._id, type: n.type });
+    if (n.type === "folder") expiredFolderIds.push(n._id);
+  }
+  if (expiredFolderIds.length > 0) {
+    const descendants = await nodesCol
+      .find({
+        ...(options.ownerId ? { ownerId: options.ownerId } : {}),
+        ancestors: { $in: expiredFolderIds },
+        status: { $in: ["trashed", "ready", "uploading"] },
+      })
+      .project<Pick<NodeDoc, "_id" | "type">>({ _id: 1, type: 1 })
+      .toArray();
+    for (const d of descendants) {
+      expandedMap.set(d._id.toString(), { _id: d._id, type: d.type });
+    }
+  }
+
+  const deletedCount = await purgeNodesPermanently(Array.from(expandedMap.values()));
+  return { scanned: expandedMap.size, deletedCount };
 }
 
 export async function hardDeleteNode(
@@ -398,9 +566,23 @@ export async function emptyTrash(ownerId: ObjectId): Promise<{ deletedCount: num
     return { deletedCount: 0 };
   }
 
-  const deletedCount = await purgeNodesPermanently(
-    trashedNodes.map((n) => ({ _id: n._id, type: n.type }))
-  );
+  const expandedMap = new Map<string, { _id: ObjectId; type: "file" | "folder" }>();
+  const folderIds: ObjectId[] = [];
+  for (const n of trashedNodes) {
+    expandedMap.set(n._id.toString(), { _id: n._id, type: n.type });
+    if (n.type === "folder") folderIds.push(n._id);
+  }
+  if (folderIds.length > 0) {
+    const orphanChildren = await nodesCol
+      .find({ ownerId, ancestors: { $in: folderIds }, status: { $in: ["ready", "uploading"] } })
+      .project<Pick<NodeDoc, "_id" | "type">>({ _id: 1, type: 1 })
+      .toArray();
+    for (const child of orphanChildren) {
+      expandedMap.set(child._id.toString(), { _id: child._id, type: child.type });
+    }
+  }
+
+  const deletedCount = await purgeNodesPermanently(Array.from(expandedMap.values()));
   return { deletedCount };
 }
 
@@ -419,8 +601,9 @@ export async function listSharedWithMe(userEmail: string, userId?: ObjectId): Pr
   const usersCol = await collections.users();
 
   const emailLower = userEmail.toLowerCase();
+  const now = new Date();
   const shareQuery: any = {
-    revokedAt: null,
+    ...buildActiveShareMongoFilter(now),
     $or: [
       { email: emailLower },
       { email: { $regex: new RegExp(`^${escapeRegex(emailLower)}$`, "i") } },
@@ -428,7 +611,9 @@ export async function listSharedWithMe(userEmail: string, userId?: ObjectId): Pr
     ],
   };
 
-  const shares = await sharesCol.find(shareQuery).sort({ createdAt: -1 }).toArray();
+  const shares = (await sharesCol.find(shareQuery).sort({ createdAt: -1 }).toArray()).filter((s) =>
+    isShareCurrentlyActive(s, now)
+  );
   if (shares.length === 0) return [];
 
   const nodeIds = shares.map((s) => s.nodeId);
@@ -530,7 +715,16 @@ export async function copyNode(
       .sort({ index: 1 })
       .toArray();
 
-    const committedObjects: Array<{ bucket: any; objectKey: string; cipherSize: number; slot: number }> = [];
+    const insertedChunkIds: ObjectId[] = [];
+    let currentChunkPending: Array<{
+      copy: ChunkCopy;
+      cipherSize: number;
+      nonce: string;
+      index: number;
+      plainSize: number;
+    }> = [];
+
+    let allChunksReplicated = originalChunks.length > 0;
 
     try {
       for (const chunk of originalChunks) {
@@ -545,16 +739,7 @@ export async function copyNode(
           const bucket = await bucketsCol.findOne({ _id: copy.bucketId });
           if (!bucket || bucket.status === "offline") continue;
           try {
-            sourceCipher = await store.get(
-              {
-                _id: bucket._id.toString(),
-                cloudAccountId: bucket.cloudAccountId,
-                bucketName: bucket.bucketName,
-                endpoint: bucket.endpoint,
-                credsEnc: bucket.credsEnc,
-              },
-              copy.objectKey
-            );
+            sourceCipher = await store.get(toBucketRef(bucket), copy.objectKey);
             if (sourceCipher) break;
           } catch (err) {
             lastErr = err;
@@ -582,14 +767,6 @@ export async function copyNode(
         );
         const sha256B64 = Buffer.from(sha256Hex, "hex").toString("base64");
 
-        const toBucketRef = (b: any) => ({
-          _id: b._id.toString(),
-          cloudAccountId: b.cloudAccountId,
-          bucketName: b.bucketName,
-          endpoint: b.endpoint,
-          credsEnc: b.credsEnc,
-        });
-
         const newCopies: ChunkCopy[] = [];
         const excludedBucketIds: string[] = [];
 
@@ -607,13 +784,7 @@ export async function copyNode(
             try {
               await store.put(toBucketRef(resv.bucket), newObjectKey, storedBuffer, sha256B64);
               await commitChunkStorage(resv.bucket._id, storedBuffer.length);
-              committedObjects.push({
-                bucket: resv.bucket,
-                objectKey: newObjectKey,
-                cipherSize: storedBuffer.length,
-                slot: resv.slot,
-              });
-              newCopies.push({
+              const createdCopy: ChunkCopy = {
                 bucketId: resv.bucket._id,
                 objectKey: newObjectKey,
                 slot: resv.slot,
@@ -621,7 +792,15 @@ export async function copyNode(
                 sha256: sha256Hex,
                 state: "ok",
                 verifiedAt: new Date(),
+              };
+              currentChunkPending.push({
+                copy: createdCopy,
+                cipherSize: storedBuffer.length,
+                nonce,
+                index: chunk.index,
+                plainSize: chunk.plainSize,
               });
+              newCopies.push(createdCopy);
               excludedBucketIds.push(resv.bucket._id.toString());
               return;
             } catch (putErr) {
@@ -639,9 +818,13 @@ export async function copyNode(
         if (chunk.copies.length > 1) {
           await storeCopyWithFallback("replica").catch(() => {});
         }
+        if (newCopies.length < 2) {
+          allChunksReplicated = false;
+        }
 
+        const insertedChunkId = new ObjectId();
         await chunksCol.insertOne({
-          _id: new ObjectId(),
+          _id: insertedChunkId,
           fileId: newFileId,
           kind: "data",
           index: chunk.index,
@@ -651,51 +834,117 @@ export async function copyNode(
           copies: newCopies,
           createdAt: new Date(),
         });
+        insertedChunkIds.push(insertedChunkId);
+        currentChunkPending = [];
       }
+
+      // Re-verify destination folder still exists before finalizing copied NodeDoc
+      let verifiedParent = newParent;
+      let verifiedAncs = newAncs;
+      if (newParent) {
+        const destCheck = await nodesCol.findOne(
+          { _id: newParent, ownerId, status: "ready" },
+          { projection: { _id: 1, ancestors: 1 } }
+        );
+        if (!destCheck) {
+          verifiedParent = null;
+          verifiedAncs = [];
+        } else {
+          verifiedAncs = [...destCheck.ancestors, destCheck._id];
+        }
+      }
+
+      let committedName = finalName;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const newNode: NodeDoc = {
+          _id: newFileId,
+          ownerId,
+          type: "file",
+          name: committedName,
+          nameLower: committedName.toLowerCase(),
+          parentId: verifiedParent,
+          ancestors: verifiedAncs,
+          status: "ready",
+          size: fileNode.size,
+          mime: fileNode.mime,
+          category: fileNode.category,
+          crypto: newCrypto,
+          chunkCount: fileNode.chunkCount,
+          protection:
+            fileNode.protection === "replicated" && allChunksReplicated ? "replicated" : "standard",
+          health: fileNode.health,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+          lastAccessedAt: new Date(),
+          digest: fileNode.digest,
+        };
+        try {
+          await nodesCol.insertOne(newNode);
+          return newNode;
+        } catch (insErr: unknown) {
+          if ((insErr as { code?: number } | null)?.code === 11000 && attempt < 2) {
+            const sibs = await nodesCol
+              .find({ ownerId, parentId: verifiedParent, status: { $in: ["uploading", "ready"] } })
+              .project({ nameLower: 1 })
+              .toArray();
+            committedName = generateUniqueSuffix(finalName, new Set(sibs.map((s) => s.nameLower)));
+            continue;
+          }
+          throw insErr;
+        }
+      }
+      throw new ConflictError("Copy naming conflict");
     } catch (err) {
-      // Clean up any partial chunks/objects created before failure
-      for (const obj of committedObjects) {
-        await store
-          .delete(
-            {
-              _id: obj.bucket._id.toString(),
-              cloudAccountId: obj.bucket.cloudAccountId,
-              bucketName: obj.bucket.bucketName,
-              endpoint: obj.bucket.endpoint,
-              credsEnc: obj.bucket.credsEnc,
-            },
-            obj.objectKey
-          )
-          .catch(() => {});
-        await freeCommittedChunkStorage(obj.bucket._id, obj.cipherSize, obj.slot).catch(() => {});
+      // Roll back per chunk without ever leaving an already-deleted chunk doc to be double-freed
+      let hasFailedDeletes = false;
+      for (const chunkId of insertedChunkIds) {
+        const cDoc = await chunksCol.findOne({ _id: chunkId });
+        if (cDoc) {
+          const res = await deleteChunkCopiesAndDoc(cDoc);
+          if (!res.deleted) hasFailedDeletes = true;
+        }
       }
-      await chunksCol.deleteMany({ fileId: newFileId }).catch(() => {});
+      if (currentChunkPending.length > 0) {
+        const failedCopies: ChunkCopy[] = [];
+        for (const pending of currentChunkPending) {
+          const ok = await deleteStoredCopyOrQueueOrphan({
+            bucketId: pending.copy.bucketId,
+            objectKey: pending.copy.objectKey,
+            cipherSize: pending.cipherSize,
+            slot: pending.copy.slot,
+          });
+          if (!ok) failedCopies.push(pending.copy);
+        }
+        if (failedCopies.length > 0) {
+          hasFailedDeletes = true;
+        }
+      }
+      if (hasFailedDeletes) {
+        await nodesCol
+          .insertOne({
+            _id: newFileId,
+            ownerId,
+            type: "file",
+            name: finalName,
+            nameLower: finalName.toLowerCase(),
+            parentId: newParent,
+            ancestors: newAncs,
+            status: "deleting",
+            size: fileNode.size,
+            mime: fileNode.mime,
+            category: fileNode.category,
+            crypto: newCrypto,
+            chunkCount: fileNode.chunkCount,
+            protection: fileNode.protection,
+            health: fileNode.health,
+            createdAt: new Date(),
+            updatedAt: new Date(),
+            lastAccessedAt: new Date(),
+          })
+          .catch(() => {});
+      }
       throw err;
     }
-
-    const newNode: NodeDoc = {
-      _id: newFileId,
-      ownerId,
-      type: "file",
-      name: finalName,
-      nameLower: finalName.toLowerCase(),
-      parentId: newParent,
-      ancestors: newAncs,
-      status: "ready",
-      size: fileNode.size,
-      mime: fileNode.mime,
-      category: fileNode.category,
-      crypto: newCrypto,
-      chunkCount: fileNode.chunkCount,
-      protection: fileNode.protection,
-      health: fileNode.health,
-      createdAt: new Date(),
-      updatedAt: new Date(),
-      lastAccessedAt: new Date(),
-      digest: fileNode.digest,
-    };
-    await nodesCol.insertOne(newNode);
-    return newNode;
   };
 
   if (sourceNode.type === "file") {
@@ -732,47 +981,60 @@ export async function copyNode(
   };
   await nodesCol.insertOne(newRootFolder);
 
+  const createdNodes: Array<{ _id: ObjectId; type: "file" | "folder" }> = [
+    { _id: newFolderId, type: "folder" },
+  ];
+
   const folderIdMap = new Map<string, ObjectId>();
   folderIdMap.set(sourceNode._id.toString(), newFolderId);
 
+  // Topological depth sort guarantees every subfolder maps before its descendants
   const descendants = await nodesCol
     .find({ ancestors: sourceNode._id, ownerId: sourceNode.ownerId, status: "ready" })
-    .sort({ ancestors: 1 })
     .toArray();
+  descendants.sort((a, b) => a.ancestors.length - b.ancestors.length);
 
-  for (const desc of descendants) {
-    const parentOldIdStr = desc.parentId ? desc.parentId.toString() : "";
-    const parentNewId = folderIdMap.get(parentOldIdStr) || newFolderId;
+  try {
+    for (const desc of descendants) {
+      const parentOldIdStr = desc.parentId ? desc.parentId.toString() : "";
+      const parentNewId = folderIdMap.get(parentOldIdStr) || newFolderId;
 
-    const relativeAncestors = desc.ancestors.slice(sourceNode.ancestors.length + 1);
-    const mappedRelative = relativeAncestors.map((a) => folderIdMap.get(a.toString()) || a);
-    const newDescAncestors = [...destAncestors, newFolderId, ...mappedRelative];
+      const relativeAncestors = desc.ancestors.slice(sourceNode.ancestors.length + 1);
+      const mappedRelative = relativeAncestors.map((a) => folderIdMap.get(a.toString()) || a);
+      const newDescAncestors = [...destAncestors, newFolderId, ...mappedRelative];
 
-    if (desc.type === "folder") {
-      const childFolderId = new ObjectId();
-      folderIdMap.set(desc._id.toString(), childFolderId);
-      await nodesCol.insertOne({
-        _id: childFolderId,
-        ownerId,
-        type: "folder",
-        name: desc.name,
-        nameLower: desc.nameLower,
-        parentId: parentNewId,
-        ancestors: newDescAncestors,
-        status: "ready",
-        size: 0,
-        mime: "application/x-directory",
-        category: "folder",
-        chunkCount: 0,
-        protection: desc.protection,
-        health: "ok",
-        createdAt: new Date(),
-        updatedAt: new Date(),
-        lastAccessedAt: new Date(),
-      });
-    } else {
-      await copySingleFile(desc, parentNewId, newDescAncestors, desc.name);
+      if (desc.type === "folder") {
+        const childFolderId = new ObjectId();
+        folderIdMap.set(desc._id.toString(), childFolderId);
+        await nodesCol.insertOne({
+          _id: childFolderId,
+          ownerId,
+          type: "folder",
+          name: desc.name,
+          nameLower: desc.nameLower,
+          parentId: parentNewId,
+          ancestors: newDescAncestors,
+          status: "ready",
+          size: 0,
+          mime: "application/x-directory",
+          category: "folder",
+          chunkCount: 0,
+          protection: desc.protection,
+          health: "ok",
+          createdAt: new Date(),
+          updatedAt: new Date(),
+          lastAccessedAt: new Date(),
+        });
+        createdNodes.push({ _id: childFolderId, type: "folder" });
+      } else {
+        const copiedFile = await copySingleFile(desc, parentNewId, newDescAncestors, desc.name);
+        createdNodes.push({ _id: copiedFile._id, type: "file" });
+      }
     }
+  } catch (err) {
+    // Roll back partially copied folder & children so failed copies do not leave half-copied trees
+    await purgeNodesPermanently(createdNodes).catch(() => {});
+    throw err;
   }
 
   return newRootFolder;

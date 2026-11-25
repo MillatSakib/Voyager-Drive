@@ -5,6 +5,7 @@ import { authorize } from "@/lib/authz";
 import { getNodeById } from "@/lib/nodes/repo";
 import { escapeRegex } from "@/lib/utils";
 import { issueStreamTicket } from "@/lib/stream/protect";
+import { buildActiveShareMongoFilter, isShareCurrentlyActive } from "@/lib/shares/repo";
 import { okResponse, errorResponse, UnauthorizedError, NotFoundError } from "@/lib/http";
 
 export async function POST(
@@ -30,15 +31,18 @@ export async function POST(
     } catch (e) {
       const sharesCol = await collections.shares();
       const emailLower = auth.user.email.toLowerCase();
-      const validShare = await sharesCol.findOne({
-        nodeId: { $in: [node._id, ...node.ancestors] },
-        revokedAt: null,
-        $or: [
-          { email: emailLower },
-          { email: { $regex: new RegExp(`^${escapeRegex(emailLower)}$`, "i") } },
-          { accessedUserIds: auth.user._id },
-        ],
-      });
+      const candidates = await sharesCol
+        .find({
+          nodeId: { $in: [node._id, ...node.ancestors] },
+          ...buildActiveShareMongoFilter(),
+          $or: [
+            { email: emailLower },
+            { email: { $regex: new RegExp(`^${escapeRegex(emailLower)}$`, "i") } },
+            { accessedUserIds: auth.user._id },
+          ],
+        })
+        .toArray();
+      const validShare = candidates.find((s) => isShareCurrentlyActive(s));
       if (!validShare) {
         throw e;
       }

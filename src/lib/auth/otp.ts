@@ -2,7 +2,7 @@ import crypto from "crypto";
 import { ObjectId } from "mongodb";
 import { collections } from "@/lib/db";
 import { encryptVault, decryptVault } from "@/lib/crypto/vault";
-import { hashToken, timingSafeCompare } from "@/lib/crypto/kek";
+import { hashToken } from "@/lib/crypto/kek";
 import { enqueueEmail } from "@/lib/mail/outbox";
 
 const SIGNUP_CHALLENGE_TTL_MS = 15 * 60 * 1000;
@@ -91,27 +91,33 @@ export async function verifySignupEmailOtp(email: string, rawCode: string): Prom
   }
 
   const otpsCol = await collections.otps();
-  const otpDoc = await otpsCol.findOne({
+  const submittedHash = hashToken(cleanCode);
+  const now = new Date();
+
+  // Atomically consume matching unexpired OTP so concurrent requests cannot reuse the same code
+  const consumed = await otpsCol.findOneAndDelete({
     email,
     purpose: "signup_verify",
-    expiresAt: { $gt: new Date() },
+    codeHash: submittedHash,
+    expiresAt: { $gt: now },
+    attempts: { $lt: MAX_OTP_ATTEMPTS },
   });
-
-  if (!otpDoc || (otpDoc.attempts || 0) >= MAX_OTP_ATTEMPTS) {
-    return false;
-  }
-
-  const submittedHash = hashToken(cleanCode);
-  if (timingSafeCompare(otpDoc.codeHash, submittedHash)) {
-    await otpsCol.deleteOne({ _id: otpDoc._id });
+  if (consumed) {
     return true;
   }
 
-  const nextAttempts = (otpDoc.attempts || 0) + 1;
-  if (nextAttempts >= MAX_OTP_ATTEMPTS) {
-    await otpsCol.deleteOne({ _id: otpDoc._id });
-  } else {
-    await otpsCol.updateOne({ _id: otpDoc._id }, { $inc: { attempts: 1 } });
+  const incremented = await otpsCol.findOneAndUpdate(
+    {
+      email,
+      purpose: "signup_verify",
+      expiresAt: { $gt: now },
+      attempts: { $lt: MAX_OTP_ATTEMPTS },
+    },
+    { $inc: { attempts: 1 } },
+    { returnDocument: "after" }
+  );
+  if (incremented && (incremented.attempts || 0) >= MAX_OTP_ATTEMPTS) {
+    await otpsCol.deleteOne({ _id: incremented._id }).catch(() => {});
   }
   return false;
 }

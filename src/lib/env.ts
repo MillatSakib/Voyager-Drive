@@ -28,6 +28,8 @@ const envSchema = z
     STREAM_CACHE_MB: z.coerce.number().int().positive().default(128),
     TRASH_RETENTION_DAYS: z.coerce.number().int().positive().default(30),
     AUDIT_RETENTION_DAYS: z.coerce.number().int().positive().default(365),
+    UPLOAD_IDLE_MINUTES: z.coerce.number().int().positive().default(120),
+    CRON_SECRET: z.string().optional().default(""),
 
     // SMTP
     SMTP_HOST: z.string().optional().default(""),

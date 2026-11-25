@@ -6,6 +6,9 @@ import { getNodeById, trashNode } from "@/lib/nodes/repo";
 import { logAudit } from "@/lib/audit";
 import { okResponse, errorResponse, UnauthorizedError, NotFoundError } from "@/lib/http";
 
+export const maxDuration = 60;
+export const dynamic = "force-dynamic";
+
 export async function POST(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }

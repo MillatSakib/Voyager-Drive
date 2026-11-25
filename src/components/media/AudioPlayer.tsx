@@ -159,8 +159,10 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
   const togglePlay = () => {
     if (!audioRef.current) return;
     if (audioRef.current.paused) {
-      audioRef.current.play();
-      setIsPlaying(true);
+      audioRef.current
+        .play()
+        .then(() => setIsPlaying(true))
+        .catch(() => setIsPlaying(false));
     } else {
       audioRef.current.pause();
       setIsPlaying(false);
@@ -250,14 +252,24 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
           src={streamSrc}
           onTimeUpdate={handleTimeUpdate}
           onLoadedMetadata={handleLoadedMetadata}
+          onPlay={() => setIsPlaying(true)}
+          onPause={() => setIsPlaying(false)}
           onEnded={() => setIsPlaying(false)}
           onError={() => {
+            setIsPlaying(false);
             setAudioError("Unable to play audio stream. Format may be unsupported or unavailable.");
           }}
           onContextMenu={(e) => e.preventDefault()}
           controlsList="nodownload"
           autoPlay
         />
+      )}
+
+      {audioError && (
+        <div className="mb-4 px-4 py-2 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-500 text-xs flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0" />
+          <span>{audioError}</span>
+        </div>
       )}
 
       {/* Visualizer / Cover Art Container */}

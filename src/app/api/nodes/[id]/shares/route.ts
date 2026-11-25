@@ -88,9 +88,12 @@ export async function POST(
     if (!auth) throw new UnauthorizedError("Not authenticated");
 
     const { id } = await params;
+    if (!ObjectId.isValid(id)) {
+      throw new NotFoundError("Item not found");
+    }
     const nodeId = new ObjectId(id);
     const node = await getNodeById(nodeId);
-    if (!node || !node.ownerId.equals(auth.user._id)) {
+    if (!node || !node.ownerId.equals(auth.user._id) || node.status !== "ready") {
       throw new NotFoundError("Item not found");
     }
 

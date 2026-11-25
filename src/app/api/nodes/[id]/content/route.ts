@@ -11,6 +11,7 @@ import {
 import { parseRange } from "@/lib/stream/range";
 import { createContentStream } from "@/lib/stream/engine";
 import { enforceRestrictedInlineMediaGuard } from "@/lib/stream/protect";
+import { buildActiveShareMongoFilter, isShareCurrentlyActive } from "@/lib/shares/repo";
 import { logAudit } from "@/lib/audit";
 import { errorResponse, UnauthorizedError, NotFoundError, ForbiddenError } from "@/lib/http";
 import { getMimeTypeFromFilename, escapeRegex } from "@/lib/utils";
@@ -94,19 +95,22 @@ async function handleFileServing(
         node
       );
     } catch (e) {
-      // Check if user has an active share on this file or an ancestor
+      // Check if user has an active, non-expired share on this file or an ancestor
       const sharesCol = await collections.shares();
       const emailLower = auth.user.email.toLowerCase();
       const nodeIdsToCheck = [node._id, ...node.ancestors];
-      const validShare = await sharesCol.findOne({
-        nodeId: { $in: nodeIdsToCheck },
-        revokedAt: null,
-        $or: [
-          { email: emailLower },
-          { email: { $regex: new RegExp(`^${escapeRegex(emailLower)}$`, "i") } },
-          { accessedUserIds: auth.user._id },
-        ],
-      });
+      const candidateShares = await sharesCol
+        .find({
+          nodeId: { $in: nodeIdsToCheck },
+          ...buildActiveShareMongoFilter(),
+          $or: [
+            { email: emailLower },
+            { email: { $regex: new RegExp(`^${escapeRegex(emailLower)}$`, "i") } },
+            { accessedUserIds: auth.user._id },
+          ],
+        })
+        .toArray();
+      const validShare = candidateShares.find((s) => isShareCurrentlyActive(s));
       if (validShare) {
         isAuthorizedViaShare = true;
         const { allowed } = await resolveShareNodeDownloadAllowed(node, validShare);
@@ -181,6 +185,7 @@ async function handleFileServing(
     );
     headers.set("Cross-Origin-Resource-Policy", "same-origin");
     headers.set("Accept-Ranges", "bytes");
+    headers.set("X-File-Size", node.size.toString());
 
     // Safe sandbox CSP (SVG and other media sandboxed; PDF viewer requires frame-ancestors 'self')
     if (effectiveMime === "image/svg+xml") {

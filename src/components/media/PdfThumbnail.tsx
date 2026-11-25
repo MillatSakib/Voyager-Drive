@@ -79,10 +79,11 @@ export const PdfThumbnail: React.FC<PdfThumbnailProps> = ({
   useEffect(() => {
     if (!isVisible || !resolvedSrc || thumbUrl || failed) return;
     let active = true;
+    const controller = new AbortController();
 
-    getPdfFirstPageThumbnail(resolvedSrc, 380, src)
+    getPdfFirstPageThumbnail(resolvedSrc, 380, src, controller.signal)
       .then((url) => {
-        if (!active) return;
+        if (!active || controller.signal.aborted) return;
         if (url) {
           setThumbUrl(url);
         } else {
@@ -91,13 +92,14 @@ export const PdfThumbnail: React.FC<PdfThumbnailProps> = ({
         }
       })
       .catch(() => {
-        if (!active) return;
+        if (!active || controller.signal.aborted) return;
         setFailed(true);
         onError?.();
       });
 
     return () => {
       active = false;
+      controller.abort();
     };
   }, [isVisible, resolvedSrc, src, thumbUrl, failed, onError]);
 

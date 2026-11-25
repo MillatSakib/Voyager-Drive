@@ -6,6 +6,9 @@ import { healStorage } from "@/lib/storage/heal";
 import { logAudit } from "@/lib/audit";
 import { okResponse, errorResponse, UnauthorizedError } from "@/lib/http";
 
+export const maxDuration = 60;
+export const dynamic = "force-dynamic";
+
 const healSchema = z.object({
   fileId: z.string().optional(),
 });

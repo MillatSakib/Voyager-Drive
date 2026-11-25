@@ -11,7 +11,6 @@ import {
   Command,
   Sun,
   Moon,
-  Timer,
   User,
 } from "lucide-react";
 import { StorageStats } from "@/lib/types";
@@ -23,7 +22,6 @@ interface NavbarProps {
   onToggleSidebar?: () => void;
   onToggleMobileSidebar?: () => void;
   isSidebarOpen?: boolean;
-  sessionRemainingSeconds?: number | null;
   onLogout: () => void;
   isDark: boolean;
   onToggleTheme: (e: React.MouseEvent<HTMLButtonElement>) => void;
@@ -38,7 +36,6 @@ export const Navbar: React.FC<NavbarProps> = ({
   onToggleSidebar,
   onToggleMobileSidebar,
   isSidebarOpen = true,
-  sessionRemainingSeconds,
   onLogout,
   isDark,
   onToggleTheme,
@@ -167,25 +164,6 @@ export const Navbar: React.FC<NavbarProps> = ({
                 }}
               />
             </div>
-          </div>
-        )}
-
-        {/* 10-Minute Auto-Logout Session Timer Pill */}
-        {sessionRemainingSeconds !== null && sessionRemainingSeconds !== undefined && (
-          <div
-            className={`flex items-center gap-1 sm:gap-1.5 px-2 py-1 sm:px-2.5 sm:py-1.5 rounded-xl border text-[10px] sm:text-[11px] font-mono transition-all duration-300 ${
-              sessionRemainingSeconds < 120
-                ? "bg-red-500/15 border-red-500/40 text-red-500 animate-pulse"
-                : "bg-slate-100/90 dark:bg-black/90 border-black/[0.06] dark:border-white/[0.12] text-slate-700 dark:text-slate-300"
-            }`}
-            title="Auto logout: Session expires after 10 minutes of inactivity"
-          >
-            <Timer className={`w-3 h-3 sm:w-3.5 sm:h-3.5 ${sessionRemainingSeconds < 120 ? "text-red-500 animate-bounce" : "text-red-500"}`} />
-            <span className="font-semibold">
-              {`${String(Math.floor(sessionRemainingSeconds / 60)).padStart(2, "0")}:${String(
-                sessionRemainingSeconds % 60
-              ).padStart(2, "0")}`}
-            </span>
           </div>
         )}
 

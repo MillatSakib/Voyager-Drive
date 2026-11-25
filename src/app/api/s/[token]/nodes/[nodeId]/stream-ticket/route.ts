@@ -53,14 +53,14 @@ export async function POST(
     );
 
     let principalKey: string;
-    let newSessionToken: string | null = null;
+    let newShareToken: string | null = null;
     if (loggedIn) {
       principalKey = `u:${loggedIn.user._id.toString()}`;
     } else if (shareSession) {
       principalKey = `s:${shareSession._id}`;
     } else {
-      newSessionToken = await createShareSession(share._id);
-      principalKey = `s:${hashToken(newSessionToken)}`;
+      newShareToken = await createShareSession(share._id);
+      principalKey = `s:${hashToken(newShareToken)}`;
     }
 
     const ticket = issueStreamTicket({
@@ -70,8 +70,8 @@ export async function POST(
     });
 
     const res = okResponse({ ticket });
-    if (newSessionToken) {
-      res.cookies.set(SHARE_SESSION_COOKIE, newSessionToken, {
+    if (newShareToken) {
+      res.cookies.set(SHARE_SESSION_COOKIE, newShareToken, {
         httpOnly: true,
         secure: process.env.NODE_ENV === "production",
         sameSite: "lax",

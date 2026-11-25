@@ -284,7 +284,7 @@ export const FileTableRow: React.FC<FileTableRowProps> = ({
                 <button
                   onClick={(e) => {
                     e.stopPropagation();
-                    downloadFile(file.downloadUrl, file.name);
+                    downloadFile(file.downloadUrl, file.name, file.size);
                   }}
                   className="p-1.5 sm:p-2 rounded-xl text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-colors cursor-pointer"
                   title="Download"

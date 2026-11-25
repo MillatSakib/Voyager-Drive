@@ -42,6 +42,17 @@ export async function POST(req: NextRequest) {
       throw new BadRequestError(policy.error || "Password does not meet requirements");
     }
 
+    // Atomically consume reset token before updating password to prevent concurrent replay
+    const consumedOtp = await otpsCol.findOneAndDelete({
+      _id: otpDoc._id,
+      codeHash: tokenHash,
+      purpose: "password_reset",
+      expiresAt: { $gt: new Date() },
+    });
+    if (!consumedOtp) {
+      throw new UnauthorizedError("Password reset link is invalid or has expired");
+    }
+
     const passwordHash = await hashPassword(password);
     await usersCol.updateOne(
       { _id: user._id },
@@ -50,9 +61,6 @@ export async function POST(req: NextRequest) {
 
     // Revoke all sessions on password reset
     await revokeAllUserSessions(user._id);
-
-    // Delete used OTP
-    await otpsCol.deleteOne({ _id: otpDoc._id });
 
     // Send security alert email
     await enqueueEmail(user.email, "security_alert", {

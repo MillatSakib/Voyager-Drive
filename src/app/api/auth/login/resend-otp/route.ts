@@ -52,7 +52,9 @@ export async function POST(req: NextRequest) {
 
     const usersCol = await collections.users();
     const user = await usersCol.findOne({ _id: new ObjectId(challengeData.userId) });
-    if (!user) throw new BadRequestError("User not found");
+    if (!user || user.status === "disabled") {
+      throw new UnauthorizedError("Account is unavailable or disabled");
+    }
 
     const emailOtp = crypto.randomInt(100000, 1000000).toString();
     const codeHash = hashToken(emailOtp);

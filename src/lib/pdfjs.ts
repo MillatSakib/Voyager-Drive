@@ -86,16 +86,19 @@ export function ensurePdfJsLoaded(): Promise<any> {
     };
     const onFail = () => {
       pdfJsLoadPromise = null;
+      existing?.remove();
+      script?.remove();
       reject(new Error("Failed to load /pdfjs/pdf.min.js"));
     };
 
+    let script: HTMLScriptElement | null = null;
     if (existing) {
       existing.addEventListener("load", onReady, { once: true });
       existing.addEventListener("error", onFail, { once: true });
       return;
     }
 
-    const script = document.createElement("script");
+    script = document.createElement("script");
     script.src = "/pdfjs/pdf.min.js";
     script.setAttribute("data-pdfjs", "true");
     script.async = true;
@@ -111,32 +114,51 @@ export function getCachedPdfThumbnail(src: string): string | undefined {
   return thumbCache.get(src);
 }
 
+export function clearPdfThumbCache(): void {
+  thumbCache.clear();
+}
+
 /**
  * Renders the first page of a PDF URL to a cached data URL for card/row thumbnails.
  */
 export function getPdfFirstPageThumbnail(
   src: string,
   targetWidth = 380,
-  cacheKey: string = src
+  cacheKey: string = src,
+  signal?: AbortSignal
 ): Promise<string | null> {
+  if (signal?.aborted) {
+    return Promise.resolve(null);
+  }
   const cached = thumbCache.get(cacheKey);
   if (cached) {
     return Promise.resolve(cached);
   }
 
   const pending = inFlightThumbs.get(cacheKey);
-  if (pending) {
+  if (pending && !signal) {
     return pending;
   }
 
-  const jobPromise = runWithThumbSlot(async (): Promise<string | null> => {
+  let jobPromise: Promise<string | null> | null = null;
+  jobPromise = runWithThumbSlot(async (): Promise<string | null> => {
+    if (signal?.aborted) return null;
     let doc: any = null;
     let page: any = null;
+    let loadingTask: any = null;
     const canvas = document.createElement("canvas");
+
+    const onAbort = () => {
+      try {
+        loadingTask?.destroy?.();
+      } catch {}
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
 
     try {
       const pdfjs = await ensurePdfJsLoaded();
-      const loadingTask = pdfjs.getDocument({
+      if (signal?.aborted) return null;
+      loadingTask = pdfjs.getDocument({
         url: src,
         withCredentials: true,
         disableAutoFetch: true,
@@ -144,7 +166,9 @@ export function getPdfFirstPageThumbnail(
       });
 
       doc = await loadingTask.promise;
+      if (signal?.aborted) return null;
       page = await doc.getPage(1);
+      if (signal?.aborted) return null;
 
       const baseViewport = page.getViewport({ scale: 1 });
       if (!baseViewport.width || !baseViewport.height) {
@@ -169,29 +193,39 @@ export function getPdfFirstPageThumbnail(
         viewport,
       }).promise;
 
+      if (signal?.aborted) return null;
+
       let dataUrl = canvas.toDataURL("image/webp", 0.85);
       if (!dataUrl || !dataUrl.startsWith("data:image/")) {
         dataUrl = canvas.toDataURL("image/jpeg", 0.85);
       }
-      if (dataUrl) {
+      if (dataUrl && !signal?.aborted) {
         setThumbCache(cacheKey, dataUrl);
       }
       return dataUrl || null;
     } catch {
       return null;
     } finally {
+      signal?.removeEventListener("abort", onAbort);
       try {
         page?.cleanup?.();
       } catch {}
       try {
         await doc?.destroy?.();
       } catch {}
+      try {
+        loadingTask?.destroy?.();
+      } catch {}
       canvas.width = 0;
       canvas.height = 0;
-      inFlightThumbs.delete(cacheKey);
+      if (jobPromise && inFlightThumbs.get(cacheKey) === jobPromise) {
+        inFlightThumbs.delete(cacheKey);
+      }
     }
   });
 
-  inFlightThumbs.set(cacheKey, jobPromise);
+  if (!pending && !signal) {
+    inFlightThumbs.set(cacheKey, jobPromise);
+  }
   return jobPromise;
 }

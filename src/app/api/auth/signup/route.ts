@@ -45,7 +45,21 @@ export async function POST(req: NextRequest) {
     const usersCol = await collections.users();
     const existing = await usersCol.findOne({ email: parsed.email });
     if (existing) {
-      throw new ConflictError("An account with this email already exists. Please sign in.");
+      if (existing.status === "invited") {
+        const otpsCol = await collections.otps();
+        const activeInvite = await otpsCol.findOne({
+          email: parsed.email,
+          purpose: "invite",
+          expiresAt: { $gt: new Date() },
+        });
+        if (!activeInvite) {
+          await usersCol.deleteOne({ _id: existing._id, status: "invited" });
+        } else {
+          throw new ConflictError("An account with this email already exists. Please sign in.");
+        }
+      } else {
+        throw new ConflictError("An account with this email already exists. Please sign in.");
+      }
     }
 
     const passwordHash = await hashPassword(parsed.password);

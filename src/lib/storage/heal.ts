@@ -2,7 +2,17 @@ import crypto from "crypto";
 import { ObjectId } from "mongodb";
 import { collections, ChunkDoc, ChunkCopy, NodeDoc, BucketDoc } from "../db";
 import { getChunkStore } from "./index";
-import { reserveChunkStorage, commitChunkStorage } from "./allocator";
+import {
+  reserveChunkStorage,
+  commitChunkStorage,
+  releaseChunkStorage,
+  ReservedAllocation,
+} from "./allocator";
+import {
+  deleteStoredCopyOrQueueOrphan,
+  isMissingObjectError,
+  toBucketRef,
+} from "./cleanup";
 import { unwrapDek } from "../crypto/dek";
 import { decryptChunk } from "../crypto/chunkcrypt";
 import { clusterBus } from "../events/bus";
@@ -63,7 +73,7 @@ export async function scanStorage(options: {
 
   for (const chunk of chunks) {
     const node = await nodesCol.findOne({ _id: chunk.fileId });
-    if (!node || !node.crypto) continue;
+    if (!node || !node.crypto || node.status !== "ready") continue;
     if (options.ownerId && !node.ownerId.equals(options.ownerId)) continue;
 
     let dek: Buffer | null = null;
@@ -81,7 +91,11 @@ export async function scanStorage(options: {
       continue;
     }
 
-    let modifiedCopies = false;
+    const updatedStates: Array<{
+      objectKey: string;
+      state: ChunkCopy["state"];
+      verifiedAt?: Date;
+    }> = [];
 
     for (let i = 0; i < chunk.copies.length; i++) {
       const copy = chunk.copies[i];
@@ -94,31 +108,18 @@ export async function scanStorage(options: {
       if (!bucket) {
         copy.state = "missing";
         missing++;
-        modifiedCopies = true;
+        updatedStates.push({ objectKey: copy.objectKey, state: "missing" });
         continue;
       }
 
       let storedBuffer: Buffer;
       try {
-        storedBuffer = await store.get(
-          {
-            _id: bucket._id.toString(),
-            cloudAccountId: bucket.cloudAccountId,
-            bucketName: bucket.bucketName,
-            endpoint: bucket.endpoint,
-            credsEnc: bucket.credsEnc,
-          },
-          copy.objectKey
-        );
-      } catch (err: any) {
-        const isNotFound =
-          err?.name === "NoSuchKey" ||
-          err?.$metadata?.httpStatusCode === 404 ||
-          err?.code === "ENOENT";
-        if (isNotFound) {
+        storedBuffer = await store.get(toBucketRef(bucket), copy.objectKey);
+      } catch (err: unknown) {
+        if (isMissingObjectError(err)) {
           copy.state = "missing";
           missing++;
-          modifiedCopies = true;
+          updatedStates.push({ objectKey: copy.objectKey, state: "missing" });
           clusterBus.emitClusterEvent({
             type: "chunk.corrupt",
             data: {
@@ -130,7 +131,10 @@ export async function scanStorage(options: {
           });
         } else {
           // Transient network or connection issue: do not mark chunk permanently corrupt!
-          console.warn(`[scanStorage] Transient error accessing chunk ${chunk.index} on bucket ${bucket.bucketName}:`, err?.message || err);
+          console.warn(
+            `[scanStorage] Transient error accessing chunk ${chunk.index} on bucket ${bucket.bucketName}:`,
+            (err as Error)?.message || err
+          );
         }
         continue;
       }
@@ -139,7 +143,7 @@ export async function scanStorage(options: {
       if (sha256Hex !== copy.sha256) {
         copy.state = "corrupt";
         corrupt++;
-        modifiedCopies = true;
+        updatedStates.push({ objectKey: copy.objectKey, state: "corrupt" });
         clusterBus.emitClusterEvent({
           type: "chunk.corrupt",
           data: {
@@ -159,7 +163,11 @@ export async function scanStorage(options: {
         copy.state = "ok";
         copy.verifiedAt = new Date();
         healthy++;
-        modifiedCopies = true; // Crucial: Always persist healthy verification to database
+        updatedStates.push({
+          objectKey: copy.objectKey,
+          state: "ok",
+          verifiedAt: copy.verifiedAt,
+        });
         if (wasDamaged) {
           clusterBus.emitClusterEvent({
             type: "chunk.healed",
@@ -171,10 +179,10 @@ export async function scanStorage(options: {
             },
           });
         }
-      } catch (err) {
+      } catch {
         copy.state = "corrupt";
         corrupt++;
-        modifiedCopies = true;
+        updatedStates.push({ objectKey: copy.objectKey, state: "corrupt" });
         clusterBus.emitClusterEvent({
           type: "chunk.corrupt",
           data: {
@@ -187,10 +195,21 @@ export async function scanStorage(options: {
       }
     }
 
-    if (modifiedCopies) {
-      await chunksCol.updateOne({ _id: chunk._id }, { $set: { copies: chunk.copies } });
+    if (updatedStates.length > 0) {
+      // Update each copy positionally by objectKey so concurrent replicateNode $push is preserved
+      for (const st of updatedStates) {
+        await chunksCol.updateOne(
+          { _id: chunk._id, "copies.objectKey": st.objectKey },
+          {
+            $set: {
+              "copies.$.state": st.state,
+              ...(st.verifiedAt ? { "copies.$.verifiedAt": st.verifiedAt } : {}),
+            },
+          }
+        );
+      }
 
-      // Synchronize file node overall health
+      // Synchronize file node overall health if node is still ready
       const allFileChunks = await chunksCol.find({ fileId: chunk.fileId, kind: "data" }).toArray();
       let hasDegraded = false;
       let hasLost = false;
@@ -201,7 +220,10 @@ export async function scanStorage(options: {
       }
       const targetHealth = hasLost ? "lost" : hasDegraded ? "degraded" : "ok";
       if (node.health !== targetHealth) {
-        await nodesCol.updateOne({ _id: node._id }, { $set: { health: targetHealth, updatedAt: new Date() } });
+        await nodesCol.updateOne(
+          { _id: node._id, status: "ready" },
+          { $set: { health: targetHealth, updatedAt: new Date() } }
+        );
       }
     }
   }
@@ -244,28 +266,25 @@ export async function healStorage(options: {
   let healed = 0;
   let failed = 0;
 
+  const healedFileIds = new Set<string>();
+
   for (const chunk of damagedChunks) {
-    if (options.ownerId) {
-      const ownerCheck = await nodesCol.findOne(
-        { _id: chunk.fileId, ownerId: options.ownerId },
-        { projection: { _id: 1 } }
-      );
-      if (!ownerCheck) continue;
-    }
+    const node = await nodesCol.findOne({ _id: chunk.fileId, status: "ready" });
+    if (!node || !node.crypto) continue;
+    if (options.ownerId && !node.ownerId.equals(options.ownerId)) continue;
+
     attempted++;
     // Look for a healthy replica copy
     const healthyCopy = chunk.copies.find((c) => c.state === "ok");
     if (!healthyCopy) {
-      // No good copy available! Mark file degraded/lost
       failed++;
+      const hadAlertLoss = node.health !== "lost";
       await nodesCol.updateOne(
-        { _id: chunk.fileId },
+        { _id: chunk.fileId, status: "ready" },
         { $set: { health: "lost", updatedAt: new Date() } }
       );
 
-      // Email owner
-      const node = await nodesCol.findOne({ _id: chunk.fileId });
-      if (node) {
+      if (hadAlertLoss) {
         const usersCol = await collections.users();
         const owner = await usersCol.findOne({ _id: node.ownerId });
         if (owner) {
@@ -286,69 +305,121 @@ export async function healStorage(options: {
       continue;
     }
 
+    let reservation: ReservedAllocation | null = null;
+    let committed = false;
+    let newObjectKey = "";
     try {
-      const goodBuffer = await store.get({
-        _id: healthyBucket._id.toString(),
-        cloudAccountId: healthyBucket.cloudAccountId,
-        bucketName: healthyBucket.bucketName,
-        endpoint: healthyBucket.endpoint,
-        credsEnc: healthyBucket.credsEnc,
-      }, healthyCopy.objectKey);
+      const goodBuffer = await store.get(toBucketRef(healthyBucket), healthyCopy.objectKey);
+      const actualSha = crypto.createHash("sha256").update(goodBuffer).digest("hex");
+      if (actualSha !== healthyCopy.sha256) {
+        throw new Error("Source copy integrity check failed");
+      }
 
       // Reserve new location on a different bucket / account
-      const node = await nodesCol.findOne({ _id: chunk.fileId });
-      const reservation = await reserveChunkStorage(chunk.cipherSize, {
-        ownerId: node?.ownerId,
+      reservation = await reserveChunkStorage(chunk.cipherSize, {
+        ownerId: node.ownerId,
         fileId: chunk.fileId.toString(),
         chunkIndex: chunk.index,
         excludeBucketIds: [healthyBucket._id.toString()],
         excludeAccountIds: [healthyBucket.cloudAccountId],
       });
 
-      const newObjectKey = `v1/${crypto.randomBytes(16).toString("hex")}`;
-      await store.put(
-        {
-          _id: reservation.bucket._id.toString(),
-          cloudAccountId: reservation.bucket.cloudAccountId,
-          bucketName: reservation.bucket.bucketName,
-          endpoint: reservation.bucket.endpoint,
-          credsEnc: reservation.bucket.credsEnc,
-        },
-        newObjectKey,
-        goodBuffer
-      );
+      newObjectKey = `v1/${crypto.randomBytes(16).toString("hex")}`;
+      await store.put(toBucketRef(reservation.bucket), newObjectKey, goodBuffer);
       await commitChunkStorage(reservation.bucket._id, chunk.cipherSize);
+      committed = true;
+
+      // Guard against file being purged while heal I/O was running
+      const stillReadyNode = await nodesCol.findOne(
+        { _id: chunk.fileId, status: "ready" },
+        { projection: { _id: 1 } }
+      );
+      if (!stillReadyNode) {
+        throw new Error("Target file deleted during heal");
+      }
+
+      const damagedCopies = chunk.copies.filter((c) => c.state !== "ok");
+      const validCopies = chunk.copies.filter((c) => c.state === "ok");
+      const newRole: ChunkCopy["role"] =
+        damagedCopies.some((c) => c.role === "primary") && healthyCopy.role !== "primary"
+          ? "primary"
+          : damagedCopies.every((c) => c.role === "replica")
+            ? "replica"
+            : "primary";
 
       const newCopy: ChunkCopy = {
         bucketId: reservation.bucket._id,
         objectKey: newObjectKey,
         slot: reservation.slot,
-        role: "primary",
+        role: newRole,
         sha256: healthyCopy.sha256,
         state: "ok",
         verifiedAt: new Date(),
       };
 
-      // Replace damaged copies
-      const validCopies = chunk.copies.filter((c) => c.state === "ok");
-      validCopies.push(newCopy);
+      const validWithNew = [...validCopies, newCopy];
+      const upd = await chunksCol.updateOne(
+        { _id: chunk._id },
+        { $set: { copies: validWithNew } }
+      );
+      if (upd.matchedCount === 0) {
+        throw new Error("Chunk document deleted during heal");
+      }
 
-      await chunksCol.updateOne({ _id: chunk._id }, { $set: { copies: validCopies } });
+      for (const badCopy of damagedCopies) {
+        await deleteStoredCopyOrQueueOrphan({
+          bucketId: badCopy.bucketId,
+          objectKey: badCopy.objectKey,
+          cipherSize: chunk.cipherSize,
+          slot: badCopy.slot,
+        });
+      }
 
       clusterBus.emitClusterEvent({
         type: "chunk.healed",
         data: {
           fileId: chunk.fileId.toString(),
-          ownerId: node?.ownerId?.toString(),
+          ownerId: node.ownerId.toString(),
           index: chunk.index,
           newSlot: reservation.slot,
         },
       });
 
+      healedFileIds.add(chunk.fileId.toString());
       healed++;
     } catch {
+      if (reservation && committed && newObjectKey) {
+        await deleteStoredCopyOrQueueOrphan({
+          bucketId: reservation.bucket._id,
+          objectKey: newObjectKey,
+          cipherSize: chunk.cipherSize,
+          slot: reservation.slot,
+        });
+      } else if (reservation && !committed) {
+        await releaseChunkStorage(reservation.bucket._id, chunk.cipherSize, reservation.slot).catch(
+          () => {}
+        );
+      }
       failed++;
     }
+  }
+
+  // Restore node.health back to "ok" (or "degraded") for files whose damaged chunks were healed
+  for (const fId of healedFileIds) {
+    const fileObjectId = new ObjectId(fId);
+    const fileChunks = await chunksCol.find({ fileId: fileObjectId, kind: "data" }).toArray();
+    let hasDegraded = false;
+    let hasLost = false;
+    for (const fc of fileChunks) {
+      const okCopies = fc.copies.filter((c) => c.state === "ok").length;
+      if (okCopies === 0) hasLost = true;
+      else if (okCopies < fc.copies.length) hasDegraded = true;
+    }
+    const nextHealth = hasLost ? "lost" : hasDegraded ? "degraded" : "ok";
+    await nodesCol.updateOne(
+      { _id: fileObjectId, status: "ready" },
+      { $set: { health: nextHealth, updatedAt: new Date() } }
+    );
   }
 
   return { attempted, healed, failed };
@@ -371,65 +442,118 @@ export async function replicateNode(nodeId: ObjectId, ownerId: ObjectId): Promis
   const store = getChunkStore();
   const bucketsCol = await collections.buckets();
 
-  for (const chunk of chunks) {
-    const primary = chunk.copies.find((c) => c.role === "primary") || chunk.copies[0];
-    if (!primary) continue;
+  const createdReplicas: Array<{ chunkId: ObjectId; copy: ChunkCopy; cipherSize: number }> = [];
 
-    const primaryBucket = await bucketsCol.findOne({ _id: primary.bucketId });
-    if (!primaryBucket) continue;
+  try {
+    for (const chunk of chunks) {
+      if (chunk.copies.length >= 2) continue;
 
-    // Read stored cipher buffer
-    const cipherBuffer = await store.get({
-      _id: primaryBucket._id.toString(),
-      cloudAccountId: primaryBucket.cloudAccountId,
-      bucketName: primaryBucket.bucketName,
-      endpoint: primaryBucket.endpoint,
-      credsEnc: primaryBucket.credsEnc,
-    }, primary.objectKey);
+      const primary = chunk.copies.find((c) => c.role === "primary" && c.state === "ok") || chunk.copies[0];
+      if (!primary) {
+        throw new Error(`Chunk ${chunk.index} has no primary copy to replicate`);
+      }
 
-    // Reserve replica in a DIFFERENT account
-    const reservation = await reserveChunkStorage(chunk.cipherSize, {
-      ownerId,
-      fileId: nodeId.toString(),
-      chunkIndex: chunk.index,
-      totalChunks: node.chunkCount,
-      role: "replica",
-      excludeBucketIds: [primaryBucket._id.toString()],
-      excludeAccountIds: [primaryBucket.cloudAccountId],
-    });
+      const primaryBucket = await bucketsCol.findOne({ _id: primary.bucketId });
+      if (!primaryBucket) {
+        throw new Error(`Primary bucket for chunk ${chunk.index} missing`);
+      }
 
-    const replicaKey = `v1/${crypto.randomBytes(16).toString("hex")}`;
-    await store.put(
-      {
-        _id: reservation.bucket._id.toString(),
-        cloudAccountId: reservation.bucket.cloudAccountId,
-        bucketName: reservation.bucket.bucketName,
-        endpoint: reservation.bucket.endpoint,
-        credsEnc: reservation.bucket.credsEnc,
-      },
-      replicaKey,
-      cipherBuffer
+      const cipherBuffer = await store.get(toBucketRef(primaryBucket), primary.objectKey);
+
+      let reservation: ReservedAllocation | null = null;
+      let committed = false;
+      let replicaKey = "";
+      try {
+        reservation = await reserveChunkStorage(chunk.cipherSize, {
+          ownerId,
+          fileId: nodeId.toString(),
+          chunkIndex: chunk.index,
+          totalChunks: node.chunkCount,
+          role: "replica",
+          excludeBucketIds: [primaryBucket._id.toString()],
+          excludeAccountIds: [primaryBucket.cloudAccountId],
+        });
+
+        replicaKey = `v1/${crypto.randomBytes(16).toString("hex")}`;
+        await store.put(toBucketRef(reservation.bucket), replicaKey, cipherBuffer);
+        await commitChunkStorage(reservation.bucket._id, chunk.cipherSize);
+        committed = true;
+
+        const stillReady = await nodesCol.findOne(
+          { _id: nodeId, ownerId, status: "ready" },
+          { projection: { _id: 1 } }
+        );
+        if (!stillReady) {
+          throw new NotFoundError("File deleted during replication");
+        }
+
+        const replicaCopy: ChunkCopy = {
+          bucketId: reservation.bucket._id,
+          objectKey: replicaKey,
+          slot: reservation.slot,
+          role: "replica",
+          sha256: primary.sha256,
+          state: "ok",
+          verifiedAt: new Date(),
+        };
+
+        const updRes = await chunksCol.updateOne(
+          { _id: chunk._id, "copies.1": { $exists: false } },
+          { $push: { copies: replicaCopy } }
+        );
+        if (updRes.matchedCount === 0) {
+          // Either concurrently replicated by another request or chunk was deleted during purge
+          await deleteStoredCopyOrQueueOrphan({
+            bucketId: reservation.bucket._id,
+            objectKey: replicaKey,
+            cipherSize: chunk.cipherSize,
+            slot: reservation.slot,
+          });
+          const existingNow = await chunksCol.findOne({ _id: chunk._id }, { projection: { _id: 1 } });
+          if (!existingNow) {
+            throw new NotFoundError("Chunk deleted during replication");
+          }
+          continue;
+        }
+
+        createdReplicas.push({ chunkId: chunk._id, copy: replicaCopy, cipherSize: chunk.cipherSize });
+      } catch (chunkErr) {
+        if (reservation && committed && replicaKey) {
+          await deleteStoredCopyOrQueueOrphan({
+            bucketId: reservation.bucket._id,
+            objectKey: replicaKey,
+            cipherSize: chunk.cipherSize,
+            slot: reservation.slot,
+          });
+        } else if (reservation && !committed) {
+          await releaseChunkStorage(reservation.bucket._id, chunk.cipherSize, reservation.slot).catch(
+            () => {}
+          );
+        }
+        throw chunkErr;
+      }
+    }
+
+    const finRes = await nodesCol.updateOne(
+      { _id: nodeId, ownerId, status: "ready" },
+      { $set: { protection: "replicated", updatedAt: new Date() } }
     );
-    await commitChunkStorage(reservation.bucket._id, chunk.cipherSize);
-
-    const replicaCopy: ChunkCopy = {
-      bucketId: reservation.bucket._id,
-      objectKey: replicaKey,
-      slot: reservation.slot,
-      role: "replica",
-      sha256: primary.sha256,
-      state: "ok",
-      verifiedAt: new Date(),
-    };
-
-    await chunksCol.updateOne(
-      { _id: chunk._id },
-      { $push: { copies: replicaCopy } }
-    );
+    if (finRes.matchedCount === 0) {
+      throw new NotFoundError("File deleted before replication finalized");
+    }
+  } catch (err) {
+    // Roll back any partial replica objects created before failure
+    for (const rep of createdReplicas.reverse()) {
+      await chunksCol
+        .updateOne({ _id: rep.chunkId }, { $pull: { copies: { objectKey: rep.copy.objectKey } } })
+        .catch(() => {});
+      await deleteStoredCopyOrQueueOrphan({
+        bucketId: rep.copy.bucketId,
+        objectKey: rep.copy.objectKey,
+        cipherSize: rep.cipherSize,
+        slot: rep.copy.slot,
+      });
+    }
+    throw err;
   }
-
-  await nodesCol.updateOne(
-    { _id: nodeId },
-    { $set: { protection: "replicated", updatedAt: new Date() } }
-  );
 }

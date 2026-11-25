@@ -1,10 +1,16 @@
-import { ChunkStore, BucketRef } from "./ChunkStore";
+import crypto from "crypto";
+import { ChunkStore, BucketRef, StoredObjectSummary } from "./ChunkStore";
+
+interface MemoryObjectEntry {
+  data: Buffer;
+  lastModified: Date;
+}
 
 export class MemoryChunkStore implements ChunkStore {
-  // Map<bucketId, Map<key, Buffer>>
-  private storage = new Map<string, Map<string, Buffer>>();
+  // Map<bucketId, Map<key, MemoryObjectEntry>>
+  private storage = new Map<string, Map<string, MemoryObjectEntry>>();
 
-  private getBucketMap(bucketId: string): Map<string, Buffer> {
+  private getBucketMap(bucketId: string): Map<string, MemoryObjectEntry> {
     let b = this.storage.get(bucketId);
     if (!b) {
       b = new Map();
@@ -15,37 +21,57 @@ export class MemoryChunkStore implements ChunkStore {
 
   async put(bucket: BucketRef, key: string, body: Buffer): Promise<void> {
     const b = this.getBucketMap(bucket._id);
-    b.set(key, Buffer.from(body));
+    b.set(key, { data: Buffer.from(body), lastModified: new Date() });
   }
 
   async get(bucket: BucketRef, key: string): Promise<Buffer> {
-    const b = this.getBucketMap(bucket._id);
-    const buf = b.get(key);
-    if (!buf) {
-      throw new Error(`Object not found in memory store: ${key}`);
+    const b = this.storage.get(bucket._id);
+    const entry = b?.get(key);
+    if (!entry) {
+      const err = new Error(`Object not found in memory store: ${key}`) as Error & { code?: string };
+      err.code = "ENOENT";
+      throw err;
     }
-    return Buffer.from(buf);
+    return Buffer.from(entry.data);
   }
 
   async head(bucket: BucketRef, key: string): Promise<{ size: number } | null> {
-    const b = this.getBucketMap(bucket._id);
-    const buf = b.get(key);
-    if (!buf) return null;
-    return { size: buf.length };
+    const entry = this.storage.get(bucket._id)?.get(key);
+    if (!entry) return null;
+    return { size: entry.data.length };
   }
 
   async delete(bucket: BucketRef, key: string): Promise<void> {
-    const b = this.getBucketMap(bucket._id);
+    const b = this.storage.get(bucket._id);
+    if (!b) return;
     b.delete(key);
+    if (b.size === 0) {
+      this.storage.delete(bucket._id);
+    }
+  }
+
+  async list(bucket: BucketRef): Promise<StoredObjectSummary[]> {
+    const b = this.storage.get(bucket._id);
+    if (!b) return [];
+    return Array.from(b.entries()).map(([key, entry]) => ({
+      key,
+      size: entry.data.length,
+      lastModified: entry.lastModified,
+    }));
   }
 
   async probe(bucket: BucketRef): Promise<{ ok: boolean; ms: number }> {
     const start = Date.now();
-    const testKey = `probe_${Date.now()}`;
+    const testKey = `_probe_${crypto.randomBytes(8).toString("hex")}`;
     const testBuf = Buffer.from("probe");
-    await this.put(bucket, testKey, testBuf);
-    await this.get(bucket, testKey);
-    await this.delete(bucket, testKey);
-    return { ok: true, ms: Date.now() - start };
+    try {
+      await this.put(bucket, testKey, testBuf);
+      await this.get(bucket, testKey);
+      return { ok: true, ms: Date.now() - start };
+    } catch {
+      return { ok: false, ms: Date.now() - start };
+    } finally {
+      await this.delete(bucket, testKey).catch(() => {});
+    }
   }
 }

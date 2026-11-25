@@ -43,8 +43,21 @@ import { ContextMenu, WorkspaceContextMenu } from "@/components/ContextMenu";
 import { RenameModal } from "@/components/RenameModal";
 import { MoveCopyModal } from "@/components/MoveCopyModal";
 import { CloudFile, StorageStats, UploadProgressItem } from "@/lib/types";
-import { formatBytes, downloadFile } from "@/lib/utils";
-import { syncMediaPreferenceFromProfile } from "@/lib/mediaPreference";
+import {
+  formatBytes,
+  downloadFile,
+  downloadManager,
+  createSpeedTracker,
+  HttpRequestError,
+  parseApiJsonResponse,
+  fetchApiJson,
+  retryTransientAsync,
+} from "@/lib/utils";
+import { clearPdfThumbCache } from "@/lib/pdfjs";
+import {
+  syncMediaPreferenceFromProfile,
+  clearClientMediaSessionState,
+} from "@/lib/mediaPreference";
 import {
   CachedDriveNode,
   DriveSnapshot,
@@ -102,13 +115,16 @@ export default function DrivePage() {
   const [isAuthenticated, setIsAuthenticated] = useState<boolean | null>(null);
   const [userProfile, setUserProfile] = useState<any>(null);
   const isAdmin = userProfile?.role === "owner" || userProfile?.role === "admin";
-  const [sessionRemainingSeconds, setSessionRemainingSeconds] = useState<number | null>(null);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
-  const sessionExpiresAtRef = useRef<number | null>(null);
   const lastSessionRefreshAtRef = useRef<number>(0);
-  const lastUserActivityAtRef = useRef<number>(0);
   const isRefreshingSessionRef = useRef<boolean>(false);
   const hasActiveUploadRef = useRef<boolean>(false);
+  const uploadControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const uploadServerIdsRef = useRef<Map<string, string>>(new Map());
+  const cancelledUploadIdsRef = useRef<Set<string>>(new Set());
+  const workerFailedUploadIdsRef = useRef<Set<string>>(new Set());
+  const authEpochRef = useRef<number>(0);
+  const snapshotAbortRef = useRef<AbortController | null>(null);
 
   // Drive state (backed by in-memory JSON snapshot)
   const [driveSnapshot, setDriveSnapshot] = useState<DriveSnapshot | null>(null);
@@ -166,31 +182,95 @@ export default function DrivePage() {
   const [isDragging, setIsDragging] = useState(false);
 
   useEffect(() => {
-    hasActiveUploadRef.current = uploadQueue.some((u) => u.status === "uploading");
+    hasActiveUploadRef.current = uploadQueue.some(
+      (u) => u.status === "uploading" || u.status === "pending"
+    );
   }, [uploadQueue]);
 
-  // Browser default warning on refresh/close while uploading
+  // Browser default warning on refresh/close while uploading + best-effort beacon abort on confirmed leave
   const uploadActive = uploadQueue.some((u) => u.status === "uploading" || u.status === "pending");
   useEffect(() => {
     if (!uploadActive) return;
-    const h = (e: BeforeUnloadEvent) => {
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
       e.preventDefault();
       e.returnValue = "";
     };
-    window.addEventListener("beforeunload", h);
-    return () => window.removeEventListener("beforeunload", h);
+    const handlePageHide = () => {
+      for (const serverUploadId of uploadServerIdsRef.current.values()) {
+        const url = `/api/uploads/${serverUploadId}/abort`;
+        if (typeof navigator !== "undefined" && typeof navigator.sendBeacon === "function") {
+          navigator.sendBeacon(url);
+        } else {
+          fetch(url, { method: "POST", keepalive: true }).catch(() => {});
+        }
+      }
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    window.addEventListener("pagehide", handlePageHide);
+    return () => {
+      window.removeEventListener("beforeunload", handleBeforeUnload);
+      window.removeEventListener("pagehide", handlePageHide);
+    };
   }, [uploadActive]);
 
-  const applySessionRemaining = useCallback((seconds: number | null | undefined) => {
-    if (seconds === null || seconds === undefined) {
-      sessionExpiresAtRef.current = null;
-      setSessionRemainingSeconds(null);
-      return;
-    }
-    const clamped = Math.max(0, Math.round(seconds));
-    sessionExpiresAtRef.current = Date.now() + clamped * 1000;
-    setSessionRemainingSeconds(clamped);
-  }, []);
+  const resetSessionState = useCallback(
+    (opts?: { expired?: boolean; clearHash?: boolean }) => {
+      authEpochRef.current += 1;
+      snapshotAbortRef.current?.abort();
+      snapshotAbortRef.current = null;
+      isSnapshotLoadingRef.current = false;
+
+      for (const controller of uploadControllersRef.current.values()) {
+        controller.abort();
+      }
+      uploadControllersRef.current.clear();
+      uploadServerIdsRef.current.clear();
+      cancelledUploadIdsRef.current.clear();
+      workerFailedUploadIdsRef.current.clear();
+      setUploadQueue([]);
+
+      downloadManager.cancelAll();
+      clearPdfThumbCache();
+      clearClientMediaSessionState();
+
+      if (typeof navigator !== "undefined" && navigator.serviceWorker?.controller) {
+        try {
+          navigator.serviceWorker.controller.postMessage({ type: "LOGOUT" });
+        } catch {}
+      }
+
+      setUserProfile(null);
+      updateDriveSnapshot(null);
+      setFiles([]);
+      setStats(null);
+      setGlobalCategoryCounts({});
+      setPreviewFile(null);
+      setShareNode(null);
+      setIsCreateFolderOpen(false);
+      setDeleteTargetKey(null);
+      setIsDeleteModalOpen(false);
+      setIsEmptyTrashModalOpen(false);
+      setSelectedIds(new Set());
+      setIsBatchDeleteModalOpen(false);
+      setContextMenu(null);
+      setWorkspaceContextMenu(null);
+      setRenameTarget(null);
+      setMoveCopyTarget(null);
+      setIsAddBucketOpen(false);
+      setIsSettingsOpen(false);
+      setCurrentFolderId(null);
+      setCurrentCategory("all");
+      setSearchQuery("");
+      setBreadcrumbs([{ id: null, name: "Home" }]);
+
+      if (opts?.clearHash !== false && typeof window !== "undefined" && window.location.hash) {
+        window.history.replaceState(null, "", window.location.pathname + window.location.search);
+      }
+
+      setIsAuthenticated(false);
+    },
+    [updateDriveSnapshot]
+  );
 
   // Check auth on boot
   const checkAuth = useCallback(async () => {
@@ -198,28 +278,26 @@ export default function DrivePage() {
       const res = await fetch("/api/auth/me", { cache: "no-store" });
       const data = await res.json();
       if (res.ok && data.ok) {
-        const now = Date.now();
-        lastSessionRefreshAtRef.current = now;
-        lastUserActivityAtRef.current = now;
+        lastSessionRefreshAtRef.current = Date.now();
+        setUserProfile((prev: any) => {
+          if (prev?.id && prev.id !== data.user?.id) {
+            authEpochRef.current += 1;
+          }
+          return data.user;
+        });
         setIsAuthenticated(true);
-        setUserProfile(data.user);
         if (data.user.preferences) {
           syncMediaPreferenceFromProfile(data.user.preferences);
         }
-        applySessionRemaining(data.remainingSessionSeconds);
       } else {
-        sessionExpiresAtRef.current = null;
-        setSessionRemainingSeconds(null);
-        setIsAuthenticated(false);
+        resetSessionState({ clearHash: false });
       }
     } catch {
-      sessionExpiresAtRef.current = null;
-      setSessionRemainingSeconds(null);
-      setIsAuthenticated(false);
+      resetSessionState({ clearHash: false });
     }
-  }, [applySessionRemaining]);
+  }, [resetSessionState]);
 
-  // Slide backend session & reset frontend countdown on navigation or user activity
+  // Slide backend session silently while site is open or user interacts
   const refreshSession = useCallback(
     async (opts?: { force?: boolean; minIntervalMs?: number }) => {
       if (isRefreshingSessionRef.current) return;
@@ -233,16 +311,13 @@ export default function DrivePage() {
       try {
         const res = await fetch("/api/auth/me", { cache: "no-store" });
         if (res.status === 401) {
-          sessionExpiresAtRef.current = null;
-          setSessionRemainingSeconds(0);
-          setIsAuthenticated(false);
+          resetSessionState({ expired: true, clearHash: true });
           return;
         }
         if (res.ok) {
           const data = await res.json();
           if (data.ok) {
             lastSessionRefreshAtRef.current = Date.now();
-            applySessionRemaining(data.remainingSessionSeconds);
           }
         }
       } catch {
@@ -251,85 +326,51 @@ export default function DrivePage() {
         isRefreshingSessionRef.current = false;
       }
     },
-    [applySessionRemaining]
+    [resetSessionState]
   );
 
   useEffect(() => {
     checkAuth();
   }, [checkAuth]);
 
-  // Wall-clock accurate session timer countdown + keep-alive during active uploads
+  // Keep backend session alive continuously while the site stays open; expires 10m after closing site
   useEffect(() => {
     if (!isAuthenticated) return;
-    const interval = setInterval(() => {
-      const expiresAtMs = sessionExpiresAtRef.current;
-      if (expiresAtMs === null) return;
-
-      const now = Date.now();
-      const remaining = Math.max(0, Math.ceil((expiresAtMs - now) / 1000));
-      setSessionRemainingSeconds(remaining);
-
-      if (hasActiveUploadRef.current && now - lastSessionRefreshAtRef.current >= 60_000) {
-        refreshSession({ force: true });
-        return;
-      }
-
-      if (remaining <= 0) {
-        const recentlyActive = now - lastUserActivityAtRef.current < 30_000;
-        if (recentlyActive || hasActiveUploadRef.current) {
-          refreshSession({ force: true });
-          return;
-        }
-        sessionExpiresAtRef.current = null;
-        setIsAuthenticated(false);
-      }
-    }, 1000);
-    return () => clearInterval(interval);
+    const heartbeat = setInterval(() => {
+      refreshSession({ force: true });
+    }, 2 * 60_000);
+    return () => clearInterval(heartbeat);
   }, [isAuthenticated, refreshSession]);
 
-  // Reset token expiry & countdown whenever user interacts (click, type, scroll, move, tab focus)
+  // Also refresh token on user interaction or returning to the tab
   useEffect(() => {
     if (!isAuthenticated) return;
 
-    const handleActiveInteraction = () => {
+    const handleActivity = () => {
       const now = Date.now();
-      lastUserActivityAtRef.current = now;
-      if (now - lastSessionRefreshAtRef.current >= 15_000) {
-        refreshSession({ minIntervalMs: 15_000 });
-      }
-    };
-
-    const handlePassiveActivity = () => {
-      const now = Date.now();
-      lastUserActivityAtRef.current = now;
-      if (now - lastSessionRefreshAtRef.current >= 30_000) {
-        refreshSession({ minIntervalMs: 30_000 });
+      if (now - lastSessionRefreshAtRef.current >= 45_000) {
+        refreshSession({ minIntervalMs: 45_000 });
       }
     };
 
     const handleVisibilityOrFocus = () => {
       if (document.visibilityState === "visible") {
-        lastUserActivityAtRef.current = Date.now();
-        refreshSession({ force: true });
+        refreshSession({ minIntervalMs: 15_000 });
       }
     };
 
-    window.addEventListener("pointerdown", handleActiveInteraction, { passive: true });
-    window.addEventListener("keydown", handleActiveInteraction, { passive: true });
-    window.addEventListener("touchstart", handleActiveInteraction, { passive: true });
-    window.addEventListener("mousemove", handlePassiveActivity, { passive: true });
-    window.addEventListener("wheel", handlePassiveActivity, { passive: true });
-    window.addEventListener("scroll", handlePassiveActivity, { passive: true, capture: true });
+    window.addEventListener("pointerdown", handleActivity, { passive: true });
+    window.addEventListener("keydown", handleActivity, { passive: true });
+    window.addEventListener("touchstart", handleActivity, { passive: true });
+    window.addEventListener("scroll", handleActivity, { passive: true, capture: true });
     window.addEventListener("focus", handleVisibilityOrFocus);
     document.addEventListener("visibilitychange", handleVisibilityOrFocus);
 
     return () => {
-      window.removeEventListener("pointerdown", handleActiveInteraction);
-      window.removeEventListener("keydown", handleActiveInteraction);
-      window.removeEventListener("touchstart", handleActiveInteraction);
-      window.removeEventListener("mousemove", handlePassiveActivity);
-      window.removeEventListener("wheel", handlePassiveActivity);
-      window.removeEventListener("scroll", handlePassiveActivity, { capture: true });
+      window.removeEventListener("pointerdown", handleActivity);
+      window.removeEventListener("keydown", handleActivity);
+      window.removeEventListener("touchstart", handleActivity);
+      window.removeEventListener("scroll", handleActivity, { capture: true });
       window.removeEventListener("focus", handleVisibilityOrFocus);
       document.removeEventListener("visibilitychange", handleVisibilityOrFocus);
     };
@@ -379,25 +420,32 @@ export default function DrivePage() {
       }
       if (isSnapshotLoadingRef.current && !force) return;
 
+      if (force) {
+        snapshotAbortRef.current?.abort();
+      }
+      const abortController = new AbortController();
+      snapshotAbortRef.current = abortController;
+      const requestEpoch = authEpochRef.current;
+
       isSnapshotLoadingRef.current = true;
       setIsLoading(true);
       setError(null);
 
       try {
         const [snapshotRes, bucketsRes] = await Promise.all([
-          fetch("/api/nodes?snapshot=1", { cache: "no-store" }),
-          fetch("/api/admin/buckets", { cache: "no-store" }),
+          fetch("/api/nodes?snapshot=1", { cache: "no-store", signal: abortController.signal }),
+          fetch("/api/admin/buckets", { cache: "no-store", signal: abortController.signal }),
         ]);
 
+        if (abortController.signal.aborted || authEpochRef.current !== requestEpoch) return;
+
         if (snapshotRes.status === 401) {
-          sessionExpiresAtRef.current = null;
-          setSessionRemainingSeconds(0);
-          updateDriveSnapshot(null);
-          setIsAuthenticated(false);
+          resetSessionState({ expired: true, clearHash: true });
           return;
         }
 
         const snapshotData = await snapshotRes.json();
+        if (abortController.signal.aborted || authEpochRef.current !== requestEpoch) return;
         if (!snapshotRes.ok || !snapshotData.ok) {
           setError(snapshotData.error || "Failed to load files");
           return;
@@ -434,6 +482,8 @@ export default function DrivePage() {
           }
         } catch {}
 
+        if (abortController.signal.aborted || authEpochRef.current !== requestEpoch) return;
+
         const newSnapshot: DriveSnapshot = {
           userId: userProfile.id,
           loadedAt: Date.now(),
@@ -444,14 +494,24 @@ export default function DrivePage() {
         };
 
         updateDriveSnapshot(newSnapshot);
-      } catch {
+      } catch (err: any) {
+        if (
+          err?.name === "AbortError" ||
+          abortController.signal.aborted ||
+          authEpochRef.current !== requestEpoch
+        ) {
+          return;
+        }
         setError("Failed to fetch files from server.");
       } finally {
-        isSnapshotLoadingRef.current = false;
-        setIsLoading(false);
+        if (snapshotAbortRef.current === abortController) {
+          snapshotAbortRef.current = null;
+          isSnapshotLoadingRef.current = false;
+          setIsLoading(false);
+        }
       }
     },
-    [isAuthenticated, userProfile?.id, updateDriveSnapshot]
+    [isAuthenticated, userProfile?.id, updateDriveSnapshot, resetSessionState]
   );
 
   useEffect(() => {
@@ -491,22 +551,26 @@ export default function DrivePage() {
 
     // Fallback only when opening an uncached subfolder inside a folder shared with the user
     const targetFolderId = currentFolderId;
+    const requestEpoch = authEpochRef.current;
+    const abortController = new AbortController();
     let cancelled = false;
+    setFiles([]);
     setIsLoading(true);
     Promise.all([
-      fetch(`/api/nodes/${targetFolderId}`),
-      fetch(`/api/nodes?parentId=${targetFolderId}`),
+      fetch(`/api/nodes/${targetFolderId}`, { cache: "no-store", signal: abortController.signal }),
+      fetch(`/api/nodes?parentId=${targetFolderId}`, {
+        cache: "no-store",
+        signal: abortController.signal,
+      }),
     ])
       .then(async ([infoRes, listRes]) => {
+        if (cancelled || authEpochRef.current !== requestEpoch) return;
         if (infoRes.status === 401 || listRes.status === 401) {
-          sessionExpiresAtRef.current = null;
-          setSessionRemainingSeconds(0);
-          updateDriveSnapshot(null);
-          setIsAuthenticated(false);
+          resetSessionState({ expired: true, clearHash: true });
           return;
         }
         const [infoData, listData] = await Promise.all([infoRes.json(), listRes.json()]);
-        if (cancelled) return;
+        if (cancelled || authEpochRef.current !== requestEpoch) return;
 
         if (listData.ok && Array.isArray(listData.nodes)) {
           const cachedChildren = listData.nodes.map(normalizeApiNode);
@@ -537,121 +601,445 @@ export default function DrivePage() {
           setError(listData.error || "Failed to load shared folder");
         }
       })
-      .catch(() => {
-        if (!cancelled) setError("Failed to fetch folder contents.");
+      .catch((err: any) => {
+        if (err?.name === "AbortError" || abortController.signal.aborted) return;
+        if (!cancelled && authEpochRef.current === requestEpoch) {
+          setError("Failed to fetch folder contents.");
+        }
       })
       .finally(() => {
-        if (!cancelled) setIsLoading(false);
+        if (!cancelled && authEpochRef.current === requestEpoch) {
+          setIsLoading(false);
+        }
       });
 
     return () => {
       cancelled = true;
+      abortController.abort();
     };
-  }, [driveSnapshot, isAuthenticated, currentCategory, currentFolderId, searchQuery, updateDriveSnapshot]);
+  }, [
+    driveSnapshot,
+    isAuthenticated,
+    currentCategory,
+    currentFolderId,
+    searchQuery,
+    updateDriveSnapshot,
+    resetSessionState,
+  ]);
 
   // Handle logout
   const handleLogout = async () => {
+    const activeUploads = Array.from(uploadServerIdsRef.current.values());
+    for (const controller of uploadControllersRef.current.values()) {
+      controller.abort();
+    }
+    if (activeUploads.length > 0) {
+      await Promise.race([
+        Promise.allSettled(
+          activeUploads.map((serverId) =>
+            fetch(`/api/uploads/${serverId}`, { method: "DELETE", keepalive: true }).catch(() => {})
+          )
+        ),
+        new Promise((resolve) => setTimeout(resolve, 800)),
+      ]);
+    }
     try {
       await fetch("/api/auth/logout", { method: "POST" });
     } catch {}
-    sessionExpiresAtRef.current = null;
-    setSessionRemainingSeconds(null);
-    updateDriveSnapshot(null);
-    setFiles([]);
-    setStats(null);
-    setGlobalCategoryCounts({});
-    setIsAuthenticated(false);
+    resetSessionState({ clearHash: true });
   };
+
+  const uploadChunkWithProgress = (
+    url: string,
+    body: Blob | ArrayBuffer,
+    signal: AbortSignal,
+    onProgress: (loadedBytes: number) => void
+  ): Promise<void> => {
+    return new Promise((resolve, reject) => {
+      if (signal.aborted) {
+        reject(new DOMException("Cancelled", "AbortError"));
+        return;
+      }
+
+      const xhr = new XMLHttpRequest();
+      xhr.open("PUT", url);
+      xhr.setRequestHeader("Content-Type", "application/octet-stream");
+
+      const handleAbort = () => xhr.abort();
+      signal.addEventListener("abort", handleAbort, { once: true });
+
+      xhr.upload.onprogress = (e) => {
+        if (e.lengthComputable) {
+          onProgress(e.loaded);
+        }
+      };
+
+      xhr.onload = () => {
+        signal.removeEventListener("abort", handleAbort);
+        try {
+          parseApiJsonResponse(xhr.responseText, xhr.status, "Chunk upload failed");
+          resolve();
+        } catch (err) {
+          reject(err);
+        }
+      };
+
+      xhr.onerror = () => {
+        signal.removeEventListener("abort", handleAbort);
+        reject(new HttpRequestError("Network error while uploading chunk", 0, true));
+      };
+
+      xhr.onabort = () => {
+        signal.removeEventListener("abort", handleAbort);
+        reject(new DOMException("Cancelled", "AbortError"));
+      };
+
+      xhr.send(body);
+    });
+  };
+
+  const handleCancelUpload = useCallback((itemId: string) => {
+    cancelledUploadIdsRef.current.add(itemId);
+    const controller = uploadControllersRef.current.get(itemId);
+    if (controller) {
+      controller.abort();
+      uploadControllersRef.current.delete(itemId);
+    }
+    const serverUploadId = uploadServerIdsRef.current.get(itemId);
+    if (serverUploadId) {
+      uploadServerIdsRef.current.delete(itemId);
+      fetch(`/api/uploads/${serverUploadId}`, { method: "DELETE" }).catch(() => {});
+    }
+    setUploadQueue((prev) =>
+      prev.map((i) =>
+        i.id === itemId && (i.status === "uploading" || i.status === "pending")
+          ? { ...i, status: "error", speed: 0, error: "Cancelled" }
+          : i
+      )
+    );
+  }, []);
+
+  const createPendingUploadItem = (file: File, suffix: string): UploadProgressItem => ({
+    id: `${file.name}-${Date.now()}-${suffix}`,
+    name: file.name,
+    size: file.size,
+    sizeFormatted: formatBytes(file.size),
+    uploadedBytes: 0,
+    speed: 0,
+    progress: 0,
+    status: "pending",
+  });
 
   // Resumable Chunked Upload
   const uploadFile = async (
     file: File,
     targetParentId?: string | null,
-    skipRefetch = false
-  ) => {
-    const uploadItem: UploadProgressItem = {
-      id: `${file.name}-${Date.now()}`,
-      name: file.name,
-      size: file.size,
-      sizeFormatted: formatBytes(file.size),
-      progress: 0,
-      status: "uploading",
-    };
+    skipRefetch = false,
+    existingId?: string,
+    maxChunkConcurrency = 8
+  ): Promise<boolean> => {
+    if (existingId && cancelledUploadIdsRef.current.has(existingId)) {
+      cancelledUploadIdsRef.current.delete(existingId);
+      return false;
+    }
 
-    setUploadQueue((prev) => [uploadItem, ...prev]);
+    const startEpoch = authEpochRef.current;
+    const itemId =
+      existingId || `${file.name}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
+    if (existingId) {
+      setUploadQueue((prev) =>
+        prev.map((i) => (i.id === itemId ? { ...i, status: "uploading", phase: "starting" } : i))
+      );
+    } else {
+      const uploadItem: UploadProgressItem = {
+        id: itemId,
+        name: file.name,
+        size: file.size,
+        sizeFormatted: formatBytes(file.size),
+        uploadedBytes: 0,
+        speed: 0,
+        progress: 0,
+        status: "uploading",
+        phase: "starting",
+      };
+      setUploadQueue((prev) => [uploadItem, ...prev]);
+    }
+
+    const controller = new AbortController();
+    uploadControllersRef.current.set(itemId, controller);
+    let stallTimer: ReturnType<typeof setInterval> | null = null;
 
     try {
       // 1. Initialize upload session
-      const initRes = await fetch("/api/uploads", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: file.name,
-          size: file.size,
-          mime: file.type || "application/octet-stream",
-          parentId: targetParentId !== undefined ? targetParentId : currentFolderId,
-        }),
-      });
-      const initData = await initRes.json();
-      if (!initData.ok) {
-        throw new Error(initData.error || "Failed to initialize upload");
-      }
+      const initData = await fetchApiJson<{
+        ok: true;
+        uploadId: string;
+        chunkSize: number;
+        totalChunks: number;
+      }>(
+        "/api/uploads",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: controller.signal,
+          body: JSON.stringify({
+            name: file.name,
+            size: file.size,
+            mime: file.type || "application/octet-stream",
+            parentId: targetParentId !== undefined ? targetParentId : currentFolderId,
+          }),
+        },
+        "Failed to initialize upload"
+      );
 
       const { uploadId, chunkSize, totalChunks } = initData;
 
-      // 2. Upload chunks with up to 3 concurrent requests
+      if (
+        controller.signal.aborted ||
+        cancelledUploadIdsRef.current.has(itemId) ||
+        authEpochRef.current !== startEpoch
+      ) {
+        fetch(`/api/uploads/${uploadId}`, { method: "DELETE", keepalive: true }).catch(() => {});
+        throw new DOMException("Cancelled", "AbortError");
+      }
+
+      uploadServerIdsRef.current.set(itemId, uploadId);
+
+      // 2. Adaptive pipelined HTTP/2 upload with zero-copy Blob streaming & steady speed window
       const chunkIndexes = Array.from({ length: totalChunks }, (_, i) => i);
+      const chunkDisplayBytes = new Array<number>(totalChunks).fill(0);
+      let totalRawBytes = 0;
+      let totalDisplayBytes = 0;
       let completedChunks = 0;
+      let latestSpeed = 0;
+      let lastEmitTime = 0;
+      let currentPhase: "starting" | "uploading" | "finalizing" = "uploading";
+      const speedTracker = createSpeedTracker({
+        stallTimeoutMs: 20_000,
+        graceHoldMs: 8000,
+        windowMs: 6000,
+        emaAlpha: 0.06,
+        sampleIntervalMs: 500,
+        stabilityBlend: 0.2,
+      });
 
-      const uploadSingleChunk = async (idx: number) => {
-        const start = idx * chunkSize;
-        const end = Math.min(start + chunkSize, file.size);
-        const blobSlice = file.slice(start, end);
-        const buffer = await blobSlice.arrayBuffer();
-
-        const putRes = await fetch(`/api/uploads/${uploadId}/chunks/${idx}`, {
-          method: "PUT",
-          headers: { "Content-Type": "application/octet-stream" },
-          body: buffer,
-        });
-
-        const putData = await putRes.json();
-        if (!putData.ok) {
-          throw new Error(putData.error || `Chunk ${idx} upload failed`);
-        }
-
-        completedChunks++;
-        const pct = Math.round((completedChunks / totalChunks) * 100);
+      const emitProgress = (
+        force = false,
+        phaseOverride?: "starting" | "uploading" | "finalizing"
+      ) => {
+        if (phaseOverride) currentPhase = phaseOverride;
+        const now = performance.now();
+        if (!force && now - lastEmitTime < 200) return;
+        lastEmitTime = now;
+        const pct =
+          file.size > 0
+            ? Math.min(99, Math.round((totalDisplayBytes / file.size) * 100))
+            : Math.min(99, Math.round((completedChunks / Math.max(1, totalChunks)) * 100));
         setUploadQueue((prev) =>
-          prev.map((i) => (i.id === uploadItem.id ? { ...i, progress: pct } : i))
+          prev.map((i) =>
+            i.id === itemId && i.status === "uploading"
+              ? {
+                  ...i,
+                  uploadedBytes: totalDisplayBytes,
+                  progress: pct,
+                  speed: latestSpeed,
+                  phase: currentPhase,
+                }
+              : i
+          )
         );
       };
 
-      // Upload chunks with up to 3 concurrent workers
+      stallTimer = setInterval(() => {
+        const now = performance.now();
+        if (speedTracker.checkStall(now)) {
+          latestSpeed = 0;
+          emitProgress(true);
+          return;
+        }
+        const heldSpeed = speedTracker.getDisplaySpeed(now);
+        if (heldSpeed !== latestSpeed) {
+          latestSpeed = heldSpeed;
+          emitProgress(true);
+        }
+      }, 600);
+
+      const uploadStartTime = performance.now();
+      const maxWorkers = Math.min(Math.max(1, maxChunkConcurrency), chunkIndexes.length);
+      let activeWorkerLimit = Math.min(4, maxWorkers);
+
+      const maybeScaleConcurrency = () => {
+        if (completedChunks < 3 || activeWorkerLimit >= maxWorkers) return;
+        const avgChunkMs = (performance.now() - uploadStartTime) / completedChunks;
+        if (avgChunkMs < 1800 && activeWorkerLimit < Math.min(8, maxWorkers)) {
+          activeWorkerLimit = Math.min(8, maxWorkers);
+        } else if (avgChunkMs < 3500 && activeWorkerLimit < Math.min(6, maxWorkers)) {
+          activeWorkerLimit = Math.min(6, maxWorkers);
+        }
+      };
+
+      const uploadSingleChunk = async (idx: number) => {
+        if (controller.signal.aborted) {
+          throw new DOMException("Cancelled", "AbortError");
+        }
+        const start = idx * chunkSize;
+        const end = Math.min(start + chunkSize, file.size);
+        const expectedChunkBytes = Math.max(0, end - start);
+        const blobSlice = file.slice(start, end);
+
+        await retryTransientAsync(
+          async () => {
+            let attemptLoaded = 0;
+            await uploadChunkWithProgress(
+              `/api/uploads/${uploadId}/chunks/${idx}`,
+              blobSlice,
+              controller.signal,
+              (loaded) => {
+                const clampedRaw = Math.min(loaded, expectedChunkBytes);
+                const deltaRaw = clampedRaw - attemptLoaded;
+                if (deltaRaw > 0) {
+                  attemptLoaded = clampedRaw;
+                  totalRawBytes += deltaRaw;
+                }
+                const cappedDisplay = Math.min(
+                  clampedRaw,
+                  Math.floor(expectedChunkBytes * 0.96)
+                );
+                const deltaDisplay = cappedDisplay - chunkDisplayBytes[idx];
+                if (deltaDisplay > 0) {
+                  chunkDisplayBytes[idx] = cappedDisplay;
+                  totalDisplayBytes += deltaDisplay;
+                }
+                latestSpeed = speedTracker.record(totalRawBytes);
+                emitProgress(false, "uploading");
+              }
+            );
+            const remainingRaw = expectedChunkBytes - attemptLoaded;
+            if (remainingRaw > 0) {
+              totalRawBytes += remainingRaw;
+            }
+          },
+          { maxAttempts: 4, baseDelayMs: 450, signal: controller.signal }
+        );
+
+        const deltaDisplay = expectedChunkBytes - chunkDisplayBytes[idx];
+        if (deltaDisplay > 0) {
+          chunkDisplayBytes[idx] = expectedChunkBytes;
+          totalDisplayBytes += deltaDisplay;
+        }
+        latestSpeed = speedTracker.record(totalRawBytes);
+        completedChunks++;
+        maybeScaleConcurrency();
+        emitProgress(true, completedChunks >= totalChunks ? "finalizing" : "uploading");
+      };
+
+      const sleepWithAbort = (ms: number) =>
+        new Promise<void>((resolve, reject) => {
+          if (ms <= 0) {
+            resolve();
+            return;
+          }
+          if (controller.signal.aborted) {
+            reject(new DOMException("Cancelled", "AbortError"));
+            return;
+          }
+          const onAbort = () => {
+            clearTimeout(timer);
+            reject(new DOMException("Cancelled", "AbortError"));
+          };
+          const timer = setTimeout(() => {
+            controller.signal.removeEventListener("abort", onAbort);
+            resolve();
+          }, ms);
+          controller.signal.addEventListener("abort", onAbort, { once: true });
+        });
+
+      // Adaptive staggered workers prevent bufferbloat waves while scaling up smoothly on fast uplinks
       const queue = [...chunkIndexes];
-      const concurrency = Math.min(3, queue.length);
-      const workers = Array.from({ length: concurrency }, async () => {
+      const workers = Array.from({ length: maxWorkers }, async (_, workerIdx) => {
+        if (workerIdx > 0 && workerIdx < activeWorkerLimit && queue.length > activeWorkerLimit) {
+          await sleepWithAbort(workerIdx * 120);
+        }
         while (queue.length > 0) {
+          if (controller.signal.aborted) {
+            throw new DOMException("Cancelled", "AbortError");
+          }
+          if (workerIdx >= activeWorkerLimit) {
+            await sleepWithAbort(300);
+            continue;
+          }
           const idx = queue.shift();
           if (idx !== undefined) {
-            await uploadSingleChunk(idx);
+            try {
+              await uploadSingleChunk(idx);
+            } catch (workerErr: any) {
+              if (
+                workerErr?.name !== "AbortError" &&
+                !cancelledUploadIdsRef.current.has(itemId) &&
+                authEpochRef.current === startEpoch
+              ) {
+                workerFailedUploadIdsRef.current.add(itemId);
+                controller.abort();
+              }
+              throw workerErr;
+            }
           }
         }
       });
       await Promise.all(workers);
 
-      // 3. Complete upload
-      const completeRes = await fetch(`/api/uploads/${uploadId}/complete`, {
-        method: "POST",
-      });
-      const completeData = await completeRes.json();
-      if (!completeData.ok) {
-        throw new Error(completeData.error || "Failed to finalize upload");
+      if (controller.signal.aborted || authEpochRef.current !== startEpoch) {
+        throw new DOMException("Cancelled", "AbortError");
       }
+
+      emitProgress(true, "finalizing");
+
+      // 3. Complete upload (retry once on transient gateway timeout/5xx)
+      let completeData: { ok: true; node?: Record<string, unknown> };
+      try {
+        completeData = await retryTransientAsync(
+          () =>
+            fetchApiJson<{ ok: true; node?: Record<string, unknown> }>(
+              `/api/uploads/${uploadId}/complete`,
+              { method: "POST", signal: controller.signal },
+              "Failed to finalize upload"
+            ),
+          { maxAttempts: 2, baseDelayMs: 600, signal: controller.signal }
+        );
+      } catch (completeErr: any) {
+        if (completeErr instanceof HttpRequestError && completeErr.status === 404) {
+          const nodeRes = await fetch(`/api/nodes/${uploadId}`, {
+            cache: "no-store",
+            signal: controller.signal,
+          }).catch(() => null);
+          const nodeJson = nodeRes ? await nodeRes.json().catch(() => null) : null;
+          if (nodeRes?.ok && nodeJson?.ok && nodeJson.node?.status === "ready") {
+            completeData = { ok: true, node: nodeJson.node };
+          } else {
+            throw completeErr;
+          }
+        } else {
+          throw completeErr;
+        }
+      }
+
+      uploadServerIdsRef.current.delete(itemId);
+      if (authEpochRef.current !== startEpoch) return false;
+      const finalSpeed = latestSpeed > 0 ? latestSpeed : speedTracker.finalSpeed(file.size);
 
       setUploadQueue((prev) =>
         prev.map((i) =>
-          i.id === uploadItem.id ? { ...i, progress: 100, status: "completed" } : i
+          i.id === itemId
+            ? {
+                ...i,
+                uploadedBytes: file.size,
+                progress: 100,
+                speed: finalSpeed,
+                status: "completed",
+                phase: undefined,
+              }
+            : i
         )
       );
 
@@ -663,75 +1051,226 @@ export default function DrivePage() {
       } else if (!skipRefetch) {
         loadDriveSnapshot(true);
       }
+      return true;
     } catch (err: any) {
-      setUploadQueue((prev) =>
-        prev.map((i) =>
-          i.id === uploadItem.id
-            ? { ...i, status: "error", error: err.message || "Upload failed" }
-            : i
-        )
-      );
+      if (authEpochRef.current !== startEpoch) {
+        return false;
+      }
+
+      const isWorkerFailure = workerFailedUploadIdsRef.current.has(itemId);
+      const isCancelled =
+        !isWorkerFailure &&
+        (err?.name === "AbortError" ||
+          controller.signal.aborted ||
+          cancelledUploadIdsRef.current.has(itemId));
+
+      const serverUploadId = uploadServerIdsRef.current.get(itemId);
+      if (serverUploadId) {
+        uploadServerIdsRef.current.delete(itemId);
+        fetch(`/api/uploads/${serverUploadId}`, { method: "DELETE", keepalive: true }).catch(
+          () => {}
+        );
+      }
+
+      if (isCancelled) {
+        setUploadQueue((prev) =>
+          prev.map((i) =>
+            i.id === itemId ? { ...i, status: "error", speed: 0, error: "Cancelled" } : i
+          )
+        );
+      } else {
+        setUploadQueue((prev) =>
+          prev.map((i) =>
+            i.id === itemId
+              ? { ...i, status: "error", speed: 0, error: err.message || "Upload failed" }
+              : i
+          )
+        );
+      }
+      return false;
+    } finally {
+      if (stallTimer) clearInterval(stallTimer);
+      uploadControllersRef.current.delete(itemId);
+      uploadServerIdsRef.current.delete(itemId);
+      cancelledUploadIdsRef.current.delete(itemId);
+      workerFailedUploadIdsRef.current.delete(itemId);
     }
   };
 
   const handleFilesSelected = async (selectedFiles: FileList | File[]) => {
     const fileList = Array.from(selectedFiles);
     if (fileList.length === 0) return;
-    if (fileList.length === 1) {
-      await uploadFile(fileList[0]);
-    } else {
-      for (const f of fileList) {
-        await uploadFile(f, currentFolderId, true);
+    const startEpoch = authEpochRef.current;
+    const entries = fileList.map((file, idx) => ({
+      file,
+      item: createPendingUploadItem(file, `${idx}-${Math.random().toString(36).slice(2, 6)}`),
+    }));
+    setUploadQueue((prev) => [...entries.map((e) => e.item), ...prev]);
+
+    const hasLargeFiles = entries.some((e) => e.file.size > 10 * 1024 * 1024);
+    const fileConcurrency = hasLargeFiles
+      ? Math.min(2, entries.length)
+      : Math.min(4, entries.length);
+    const chunkConcurrency = fileConcurrency === 1 ? 8 : hasLargeFiles ? 4 : 3;
+
+    let cursor = 0;
+    const runFileWorker = async () => {
+      while (cursor < entries.length) {
+        if (authEpochRef.current !== startEpoch) break;
+        const entry = entries[cursor++];
+        if (!entry) break;
+        const { file, item } = entry;
+        if (cancelledUploadIdsRef.current.has(item.id)) {
+          cancelledUploadIdsRef.current.delete(item.id);
+          continue;
+        }
+        await uploadFile(file, currentFolderId, entries.length > 1, item.id, chunkConcurrency);
       }
-    }
+    };
+
+    await Promise.all(Array.from({ length: fileConcurrency }, () => runFileWorker()));
   };
 
-  // Folder Upload: Creates nested folder structure and uploads files inside
+  // Folder Upload: Creates nested folder structure and uploads files inside concurrently
   const handleFolderUpload = async (selectedFiles: FileList | File[]) => {
     const filesArray = Array.from(selectedFiles);
     if (filesArray.length === 0) return;
 
-    const folderMap = new Map<string, string>();
+    const startEpoch = authEpochRef.current;
+    const entries = filesArray.map((file, idx) => ({
+      file,
+      item: createPendingUploadItem(file, `${idx}-${Math.random().toString(36).slice(2, 6)}`),
+    }));
+    setUploadQueue((prev) => [...entries.map((e) => e.item), ...prev]);
 
-    for (const file of filesArray) {
-      const relPath = (file as any).webkitRelativePath || file.name;
-      const segments = relPath.split("/").filter(Boolean);
+    const folderPromiseMap = new Map<string, Promise<{ id?: string; error?: string }>>();
+    const createdFolders = new Map<string, { path: string; id: string; depth: number }>();
+    const foldersWithSuccess = new Set<string>();
 
-      let effectiveParentId: string | null = currentFolderId;
+    const ensureFolderCreated = (
+      currentPath: string,
+      segName: string,
+      parentId: string | null,
+      depth: number
+    ): Promise<{ id?: string; error?: string }> => {
+      const existing = folderPromiseMap.get(currentPath);
+      if (existing) return existing;
 
-      if (segments.length > 1) {
-        let currentPath = "";
-        for (let i = 0; i < segments.length - 1; i++) {
-          const segName = segments[i];
-          currentPath = currentPath ? `${currentPath}/${segName}` : segName;
+      const task = (async (): Promise<{ id?: string; error?: string }> => {
+        try {
+          const res = await fetch("/api/nodes/folder", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ name: segName, parentId }),
+          });
+          const data = await res.json();
+          if (res.ok && data.ok && data.folder) {
+            createdFolders.set(currentPath, { path: currentPath, id: data.folder.id, depth });
+            const folderNode = normalizeApiNode(data.folder);
+            updateDriveSnapshot((prev) =>
+              prev ? upsertNodesInSnapshot(prev, [folderNode]) : prev
+            );
+            return { id: data.folder.id };
+          }
+          return { error: data?.error || "Failed to create folder" };
+        } catch (err) {
+          console.error("Folder creation failed during folder upload", err);
+          return { error: "Failed to create folder" };
+        }
+      })();
 
-          if (folderMap.has(currentPath)) {
-            effectiveParentId = folderMap.get(currentPath)!;
-          } else {
-            try {
-              const res = await fetch("/api/nodes/folder", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ name: segName, parentId: effectiveParentId }),
-              });
-              const data = await res.json();
-              if (res.ok && data.ok && data.folder) {
-                effectiveParentId = data.folder.id;
-                folderMap.set(currentPath, data.folder.id);
-                const folderNode = normalizeApiNode(data.folder);
-                updateDriveSnapshot((prev) =>
-                  prev ? upsertNodesInSnapshot(prev, [folderNode]) : prev
-                );
-              }
-            } catch (err) {
-              console.error("Folder creation failed during folder upload", err);
+      folderPromiseMap.set(currentPath, task);
+      return task;
+    };
+
+    const hasLargeFiles = entries.some((e) => e.file.size > 10 * 1024 * 1024);
+    const fileConcurrency = hasLargeFiles
+      ? Math.min(2, entries.length)
+      : Math.min(4, entries.length);
+    const chunkConcurrency = fileConcurrency === 1 ? 8 : hasLargeFiles ? 4 : 3;
+
+    let cursor = 0;
+    const runFolderFileWorker = async () => {
+      while (cursor < entries.length) {
+        if (authEpochRef.current !== startEpoch) break;
+        const entry = entries[cursor++];
+        if (!entry) break;
+        const { file, item } = entry;
+
+        if (cancelledUploadIdsRef.current.has(item.id)) {
+          cancelledUploadIdsRef.current.delete(item.id);
+          continue;
+        }
+
+        const relPath = (file as any).webkitRelativePath || file.name;
+        const segments = relPath.split("/").filter(Boolean);
+
+        let effectiveParentId: string | null = currentFolderId;
+        let folderFailedReason: string | null = null;
+        const ancestorPaths: string[] = [];
+
+        if (segments.length > 1) {
+          let currentPath = "";
+          for (let i = 0; i < segments.length - 1; i++) {
+            if (authEpochRef.current !== startEpoch) {
+              folderFailedReason = "Session changed";
+              break;
+            }
+            const segName = segments[i];
+            currentPath = currentPath ? `${currentPath}/${segName}` : segName;
+            ancestorPaths.push(currentPath);
+
+            const res = await ensureFolderCreated(currentPath, segName, effectiveParentId, i + 1);
+            if (res.id) {
+              effectiveParentId = res.id;
+            } else {
+              folderFailedReason = res.error || "Failed to create folder";
+              break;
             }
           }
         }
-      }
 
-      // Upload with skipRefetch=true; each completed upload updates the local JSON snapshot directly
-      await uploadFile(file, effectiveParentId, true);
+        if (folderFailedReason) {
+          setUploadQueue((prev) =>
+            prev.map((i) =>
+              i.id === item.id ? { ...i, status: "error", speed: 0, error: folderFailedReason } : i
+            )
+          );
+          continue;
+        }
+
+        if (cancelledUploadIdsRef.current.has(item.id)) {
+          cancelledUploadIdsRef.current.delete(item.id);
+          continue;
+        }
+
+        const ok = await uploadFile(file, effectiveParentId, true, item.id, chunkConcurrency);
+        if (ok) {
+          for (const p of ancestorPaths) {
+            foldersWithSuccess.add(p);
+          }
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: fileConcurrency }, () => runFolderFileWorker()));
+
+    if (authEpochRef.current === startEpoch && createdFolders.size > 0) {
+      const emptyFolders = Array.from(createdFolders.values())
+        .filter((f) => !foldersWithSuccess.has(f.path))
+        .sort((a, b) => b.depth - a.depth);
+      if (emptyFolders.length > 0) {
+        const deletedIds: string[] = [];
+        for (const f of emptyFolders) {
+          try {
+            const delRes = await fetch(`/api/nodes/${f.id}`, { method: "DELETE" });
+            if (delRes.ok) deletedIds.push(f.id);
+          } catch {}
+        }
+        if (deletedIds.length > 0) {
+          updateDriveSnapshot((prev) => (prev ? deleteNodesInSnapshot(prev, deletedIds) : prev));
+        }
+      }
     }
   };
 
@@ -814,7 +1353,6 @@ export default function DrivePage() {
     applyRouteFromHash();
 
     const handleHash = () => {
-      lastUserActivityAtRef.current = Date.now();
       applyRouteFromHash();
       refreshSession({ minIntervalMs: 1500 });
     };
@@ -831,7 +1369,6 @@ export default function DrivePage() {
   // Folder navigation (updates hash so browser back/forward history is preserved)
   const handleOpenFolder = useCallback(
     (folderId: string) => {
-      lastUserActivityAtRef.current = Date.now();
       refreshSession({ minIntervalMs: 1500 });
       if (typeof window !== "undefined") {
         window.location.hash = `folders/${folderId}`;
@@ -842,7 +1379,6 @@ export default function DrivePage() {
 
   const handleBreadcrumbClick = useCallback(
     (targetId: string | null) => {
-      lastUserActivityAtRef.current = Date.now();
       refreshSession({ minIntervalMs: 1500 });
       if (typeof window !== "undefined") {
         if (targetId) {
@@ -857,7 +1393,6 @@ export default function DrivePage() {
 
   const handleSelectCategory = useCallback(
     (cat: string) => {
-      lastUserActivityAtRef.current = Date.now();
       refreshSession({ minIntervalMs: 1500 });
       if (typeof window !== "undefined") {
         if (cat === "all") {
@@ -1146,12 +1681,17 @@ export default function DrivePage() {
       if (data.ok) {
         setSelectedIds(new Set());
         setIsBatchDeleteModalOpen(false);
-        updateDriveSnapshot((prev) => {
-          if (!prev) return prev;
-          return action === "delete"
-            ? deleteNodesInSnapshot(prev, ids)
-            : trashNodesInSnapshot(prev, ids);
-        });
+        const processedCount = typeof data.count === "number" ? data.count : ids.length;
+        if (processedCount < ids.length) {
+          await loadDriveSnapshot(true);
+        } else {
+          updateDriveSnapshot((prev) => {
+            if (!prev) return prev;
+            return action === "delete"
+              ? deleteNodesInSnapshot(prev, ids)
+              : trashNodesInSnapshot(prev, ids);
+          });
+        }
       } else {
         alert(data.error || "Batch action failed");
       }
@@ -1181,31 +1721,33 @@ export default function DrivePage() {
     if (counts.all === undefined) counts.all = files.length;
     files.forEach((f) => {
       if (counts[f.category] === undefined) counts[f.category] = 0;
-      if (f.isStarred) counts["starred"] = (counts["starred"] || 0) + 1;
     });
     return counts;
   }, [files, globalCategoryCounts]);
 
   const previewModalFile = useMemo(() => {
     if (!previewFile) return null;
+    const liveFile = files.find((f) => f.id === previewFile.id) || previewFile;
     return {
-      id: previewFile.id!,
-      name: previewFile.name,
-      sizeFormatted: previewFile.sizeFormatted,
-      category: previewFile.category as any,
-      mime: previewFile.contentType,
-      updatedAt: previewFile.lastModified,
-      allowDownload: previewFile.isSharedWithMe
-        ? previewFile.allowDownload !== false && !previewFile.downloadRestricted
-        : !previewFile.downloadRestricted,
-      downloadRestricted: Boolean(previewFile.downloadRestricted),
+      id: liveFile.id!,
+      name: liveFile.name,
+      size: liveFile.size,
+      sizeFormatted: liveFile.sizeFormatted,
+      category: liveFile.category as any,
+      mime: liveFile.contentType,
+      updatedAt: liveFile.lastModified,
+      allowDownload: liveFile.isSharedWithMe
+        ? liveFile.allowDownload !== false && !liveFile.downloadRestricted
+        : !liveFile.downloadRestricted,
+      downloadRestricted: Boolean(liveFile.downloadRestricted),
     };
-  }, [previewFile]);
+  }, [previewFile, files]);
 
   const previewModalItemsList = useMemo(() => {
     return files.map((f) => ({
       id: f.id!,
       name: f.name,
+      size: f.size,
       sizeFormatted: f.sizeFormatted,
       category: f.category as any,
       mime: f.contentType,
@@ -1247,7 +1789,6 @@ export default function DrivePage() {
           }
         }}
         onToggleMobileSidebar={() => setIsMobileSidebarOpen((prev) => !prev)}
-        sessionRemainingSeconds={sessionRemainingSeconds}
         onLogout={handleLogout}
         isDark={isDark}
         onToggleTheme={handleToggleTheme}
@@ -1271,6 +1812,7 @@ export default function DrivePage() {
         {/* Main Content Area */}
         <main
           onDragOver={(e) => {
+            if (!e.dataTransfer?.types?.includes("Files")) return;
             e.preventDefault();
             setIsDragging(true);
           }}
@@ -1678,7 +2220,15 @@ export default function DrivePage() {
       )}
 
       {/* Upload Drawer */}
-      <UploadDrawer queue={uploadQueue} onClear={() => setUploadQueue([])} />
+      <UploadDrawer
+        queue={uploadQueue}
+        onClear={() =>
+          setUploadQueue((prev) =>
+            prev.filter((i) => i.status === "uploading" || i.status === "pending")
+          )
+        }
+        onCancelItem={handleCancelUpload}
+      />
 
       {/* Preview Modal */}
       <FilePreviewModal
@@ -1779,7 +2329,7 @@ export default function DrivePage() {
           }}
           onOpenFolder={(k) => handleOpenFolder(k)}
           onDownload={(f) => {
-            if (f.downloadUrl) downloadFile(f.downloadUrl, f.name);
+            if (f.downloadUrl) downloadFile(f.downloadUrl, f.name, f.size);
           }}
           onDuplicate={handleDuplicate}
           onMove={(f) => setMoveCopyTarget({ file: f, mode: "move" })}

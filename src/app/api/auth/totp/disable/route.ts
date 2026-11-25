@@ -40,7 +40,7 @@ export async function POST(req: NextRequest) {
       { _id: auth.user._id },
       {
         $unset: { totp: "" },
-        $set: { updatedAt: new Date() },
+        $set: { recoveryCodeHashes: [], updatedAt: new Date() },
       }
     );
 

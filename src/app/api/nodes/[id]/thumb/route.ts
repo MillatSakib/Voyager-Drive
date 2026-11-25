@@ -3,13 +3,15 @@ import sharp from "sharp";
 import { validateSession } from "@/lib/auth/session";
 import { authorize } from "@/lib/authz";
 import { getNodeById, isNodeDownloadRestrictedEffective } from "@/lib/nodes/repo";
-import { collections, ChunkDoc, ChunkCopy } from "@/lib/db";
+import { collections, ChunkCopy } from "@/lib/db";
 import { unwrapDek } from "@/lib/crypto/dek";
 import { decryptChunk, encryptChunk } from "@/lib/crypto/chunkcrypt";
 import { getChunkStore } from "@/lib/storage";
-import { reserveChunkStorage, commitChunkStorage } from "@/lib/storage/allocator";
+import { reserveChunkStorage, commitChunkStorage, releaseChunkStorage } from "@/lib/storage/allocator";
+import { deleteChunkCopiesAndDoc, deleteStoredCopyOrQueueOrphan, isMissingObjectError, toBucketRef } from "@/lib/storage/cleanup";
 import { errorResponse, UnauthorizedError, NotFoundError, ForbiddenError } from "@/lib/http";
 import crypto from "crypto";
+import { ObjectId } from "mongodb";
 
 export async function GET(
   req: NextRequest,
@@ -60,7 +62,7 @@ export async function GET(
     const store = getChunkStore();
     const bucketsCol = await collections.buckets();
 
-    // Check if thumbnail chunk already exists
+    // Check if thumbnail chunk already exists across any readable copy
     const existingThumbChunk = await chunksCol.findOne({ fileId: node._id, kind: "thumb" });
     const dek = unwrapDek(
       {
@@ -73,61 +75,51 @@ export async function GET(
     );
 
     if (existingThumbChunk && existingThumbChunk.copies.length > 0) {
-      const copy = existingThumbChunk.copies[0];
-      const bucket = await bucketsCol.findOne({ _id: copy.bucketId });
-      if (bucket) {
-        const storedCipher = await store.get(
-          {
-            _id: bucket._id.toString(),
-            cloudAccountId: bucket.cloudAccountId,
-            bucketName: bucket.bucketName,
-            endpoint: bucket.endpoint,
-            credsEnc: bucket.credsEnc,
-          },
-          copy.objectKey
-        );
-        const plainThumb = decryptChunk(
-          dek,
-          node._id.toString(),
-          0,
-          1,
-          storedCipher
-        );
-
-        return new NextResponse(new Uint8Array(plainThumb), {
-          status: 200,
-          headers: {
-            "Content-Type": "image/webp",
-            "Cache-Control": isRestricted
-              ? "private, no-store, no-cache, must-revalidate, max-age=0"
-              : "private, max-age=86400",
-            "Cross-Origin-Resource-Policy": "same-origin",
-            "X-Content-Type-Options": "nosniff",
-          },
-        });
+      let staleMissing = true;
+      for (const copy of existingThumbChunk.copies) {
+        const bucket = await bucketsCol.findOne({ _id: copy.bucketId });
+        if (!bucket) continue;
+        try {
+          const storedCipher = await store.get(toBucketRef(bucket), copy.objectKey);
+          const plainThumb = decryptChunk(dek, node._id.toString(), 0, 1, storedCipher);
+          return new NextResponse(new Uint8Array(plainThumb), {
+            status: 200,
+            headers: {
+              "Content-Type": "image/webp",
+              "Cache-Control": isRestricted
+                ? "private, no-store, no-cache, must-revalidate, max-age=0"
+                : "private, max-age=86400",
+              "Cross-Origin-Resource-Policy": "same-origin",
+              "X-Content-Type-Options": "nosniff",
+            },
+          });
+        } catch (thumbReadErr) {
+          if (!isMissingObjectError(thumbReadErr)) {
+            staleMissing = false;
+          }
+        }
+      }
+      if (staleMissing) {
+        await deleteChunkCopiesAndDoc(existingThumbChunk).catch(() => {});
       }
     }
 
-    // Generate thumbnail on-demand: read chunk 0 of original image
+    // Generate thumbnail on-demand: read chunk 0 from any readable copy
     const dataChunk0 = await chunksCol.findOne({ fileId: node._id, kind: "data", index: 0 });
     if (!dataChunk0 || dataChunk0.copies.length === 0) {
       throw new NotFoundError("Original image chunk not found");
     }
 
-    const copy0 = dataChunk0.copies[0];
-    const bucket0 = await bucketsCol.findOne({ _id: copy0.bucketId });
-    if (!bucket0) throw new NotFoundError("Bucket not found");
-
-    const cipher0 = await store.get(
-      {
-        _id: bucket0._id.toString(),
-        cloudAccountId: bucket0.cloudAccountId,
-        bucketName: bucket0.bucketName,
-        endpoint: bucket0.endpoint,
-        credsEnc: bucket0.credsEnc,
-      },
-      copy0.objectKey
-    );
+    let cipher0: Buffer | null = null;
+    for (const c of dataChunk0.copies) {
+      const b = await bucketsCol.findOne({ _id: c.bucketId });
+      if (!b || b.status === "offline") continue;
+      try {
+        cipher0 = await store.get(toBucketRef(b), c.objectKey);
+        break;
+      } catch {}
+    }
+    if (!cipher0) throw new NotFoundError("Bucket not found");
 
     const plain0 = decryptChunk(dek, node._id.toString(), 0, node.chunkCount, cipher0);
 
@@ -152,6 +144,7 @@ export async function GET(
     );
 
     const resv = await reserveChunkStorage(storedBuffer.length, {
+      ownerId: node.ownerId,
       fileId: node._id.toString(),
       chunkIndex: 0,
       totalChunks: 1,
@@ -159,17 +152,25 @@ export async function GET(
     });
 
     const thumbKey = `v1/thumb_${crypto.randomBytes(16).toString("hex")}`;
-    await store.put(
-      {
-        _id: resv.bucket._id.toString(),
-        cloudAccountId: resv.bucket.cloudAccountId,
-        bucketName: resv.bucket.bucketName,
-        endpoint: resv.bucket.endpoint,
-        credsEnc: resv.bucket.credsEnc,
-      },
-      thumbKey,
-      storedBuffer
+    try {
+      await store.put(toBucketRef(resv.bucket), thumbKey, storedBuffer);
+    } catch (putErr) {
+      await releaseChunkStorage(resv.bucket._id, storedBuffer.length, resv.slot).catch(() => {});
+      throw putErr;
+    }
+
+    // Re-verify node is still active before persisting DB thumb doc
+    const nodesCol = await collections.nodes();
+    const stillReadyNode = await nodesCol.findOne(
+      { _id: node._id, status: "ready" },
+      { projection: { _id: 1 } }
     );
+    if (!stillReadyNode) {
+      await store.delete(toBucketRef(resv.bucket), thumbKey).catch(() => {});
+      await releaseChunkStorage(resv.bucket._id, storedBuffer.length, resv.slot).catch(() => {});
+      throw new NotFoundError("File not found");
+    }
+
     await commitChunkStorage(resv.bucket._id, storedBuffer.length);
 
     const thumbCopy: ChunkCopy = {
@@ -182,22 +183,71 @@ export async function GET(
       verifiedAt: new Date(),
     };
 
-    await chunksCol.updateOne(
-      { fileId: node._id, kind: "thumb" },
-      {
-        $set: {
+    // Insert only if no concurrent request beat us; otherwise delete/queue the duplicate object
+    let existingWinner: unknown = null;
+    try {
+      existingWinner = await chunksCol.findOneAndUpdate(
+        { fileId: node._id, kind: "thumb" },
+        {
+          $setOnInsert: {
+            _id: new ObjectId(),
+            fileId: node._id,
+            kind: "thumb",
+            index: 0,
+            plainSize: thumbBuffer.length,
+            cipherSize: storedBuffer.length,
+            nonce,
+            copies: [thumbCopy],
+            createdAt: new Date(),
+          },
+        },
+        { upsert: true, returnDocument: "before" }
+      );
+    } catch (dbErr: unknown) {
+      await deleteStoredCopyOrQueueOrphan({
+        bucketId: resv.bucket._id,
+        objectKey: thumbKey,
+        cipherSize: storedBuffer.length,
+        slot: resv.slot,
+      });
+      if ((dbErr as { code?: number } | null)?.code === 11000) {
+        // Concurrent request won the unique insert — still safe to return rendered thumbnail
+        existingWinner = null;
+      } else {
+        throw dbErr;
+      }
+    }
+
+    if (existingWinner) {
+      await deleteStoredCopyOrQueueOrphan({
+        bucketId: resv.bucket._id,
+        objectKey: thumbKey,
+        cipherSize: storedBuffer.length,
+        slot: resv.slot,
+      });
+    } else {
+      // Final check: if node was purged concurrently with our upsert, remove zombie thumb doc & R2 object
+      const confirmedReady = await nodesCol.findOne(
+        { _id: node._id, status: "ready" },
+        { projection: { _id: 1 } }
+      );
+      if (!confirmedReady) {
+        const orphanThumb = await chunksCol.findOneAndDelete({
           fileId: node._id,
           kind: "thumb",
-          index: 0,
-          plainSize: thumbBuffer.length,
-          cipherSize: storedBuffer.length,
-          nonce,
-          copies: [thumbCopy],
-          createdAt: new Date(),
-        },
-      },
-      { upsert: true }
-    );
+          "copies.objectKey": thumbKey,
+        });
+        if (orphanThumb) {
+          await deleteStoredCopyOrQueueOrphan({
+            bucketId: resv.bucket._id,
+            objectKey: thumbKey,
+            cipherSize: storedBuffer.length,
+            slot: resv.slot,
+          });
+        }
+        throw new NotFoundError("File not found");
+      }
+    }
 
     return new NextResponse(new Uint8Array(thumbBuffer), {
       status: 200,

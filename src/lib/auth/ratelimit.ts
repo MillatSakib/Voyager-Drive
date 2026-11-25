@@ -13,14 +13,32 @@ export async function checkRateLimit(
 ): Promise<RateLimitResult> {
   const rateLimitsCol = await collections.rateLimits();
   const now = new Date();
-  const resetAt = new Date(now.getTime() + windowSeconds * 1000);
+  const nextResetAt = new Date(now.getTime() + windowSeconds * 1000);
 
+  // Atomically reset expired windows or increment active windows in a single pipeline update
   const doc = await rateLimitsCol.findOneAndUpdate(
     { key },
-    {
-      $inc: { count: 1 },
-      $setOnInsert: { resetAt },
-    },
+    [
+      {
+        $set: {
+          key,
+          count: {
+            $cond: [
+              { $or: [{ $eq: [{ $type: "$resetAt" }, "missing"] }, { $lte: ["$resetAt", now] }] },
+              1,
+              { $add: [{ $ifNull: ["$count", 0] }, 1] },
+            ],
+          },
+          resetAt: {
+            $cond: [
+              { $or: [{ $eq: [{ $type: "$resetAt" }, "missing"] }, { $lte: ["$resetAt", now] }] },
+              nextResetAt,
+              "$resetAt",
+            ],
+          },
+        },
+      },
+    ],
     {
       upsert: true,
       returnDocument: "after",
@@ -28,30 +46,17 @@ export async function checkRateLimit(
   );
 
   if (!doc) {
-    return { allowed: true, remaining: maxRequests - 1, resetAt };
-  }
-
-  // If previous window has passed, reset
-  if (doc.resetAt && new Date(doc.resetAt) < now) {
-    await rateLimitsCol.updateOne(
-      { key },
-      { $set: { count: 1, resetAt } }
-    );
-    return { allowed: true, remaining: maxRequests - 1, resetAt };
+    return { allowed: true, remaining: maxRequests - 1, resetAt: nextResetAt };
   }
 
   const count = doc.count || 1;
   const allowed = count <= maxRequests;
   const remaining = Math.max(0, maxRequests - count);
 
-  return { allowed, remaining, resetAt: doc.resetAt || resetAt };
+  return { allowed, remaining, resetAt: doc.resetAt || nextResetAt };
 }
 
-export async function recordFailedLogin(user: UserDoc | null, ip: string): Promise<{ locked: boolean; lockedUntil?: Date }> {
-  // IP-level rate limit
-  const maxIpAttempts = process.env.NODE_ENV === "development" ? 100 : 10;
-  await checkRateLimit(`login_ip:${ip}`, maxIpAttempts, 600);
-
+export async function recordFailedLogin(user: UserDoc | null, _ip: string): Promise<{ locked: boolean; lockedUntil?: Date }> {
   if (!user) {
     return { locked: false };
   }

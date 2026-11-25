@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useMemo, useCallback } from "react";
+import React, { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import {
@@ -183,15 +183,24 @@ export default function ShareViewerPage() {
   const handleToggleWrap = () => {
     const nextVal = !isWrapped;
     setIsWrapped(nextVal);
-    saveTextWrapPreference(nextVal);
+    saveTextWrapPreference(nextVal, false);
   };
 
+  const folderAbortRef = useRef<AbortController | null>(null);
+
   const loadFolderContents = async (folderId: string) => {
+    folderAbortRef.current?.abort();
+    const controller = new AbortController();
+    folderAbortRef.current = controller;
+
     try {
       setFolderLoading(true);
       setSearchQuery("");
-      const res = await fetch(`/api/s/${token}/nodes?parentId=${folderId}`);
+      const res = await fetch(`/api/s/${token}/nodes?parentId=${folderId}`, {
+        signal: controller.signal,
+      });
       const data = await res.json();
+      if (controller.signal.aborted) return;
       if (data.ok) {
         setFolderNodes(data.nodes || []);
         setCurrentFolderId(folderId);
@@ -202,20 +211,25 @@ export default function ShareViewerPage() {
         }
         setFolderNodes([]);
       }
-    } catch {
-      setFolderNodes([]);
+    } catch (err: any) {
+      if (err?.name !== "AbortError") {
+        setFolderNodes([]);
+      }
     } finally {
-      setFolderLoading(false);
+      if (folderAbortRef.current === controller) {
+        setFolderLoading(false);
+      }
     }
   };
 
-  const fetchShareInfo = async () => {
+  const fetchShareInfo = async (signal?: AbortSignal) => {
     try {
       setLoading(true);
       setError(null);
       setErrorCode(null);
-      const res = await fetch(`/api/s/${token}/open`, { method: "POST" });
+      const res = await fetch(`/api/s/${token}/open`, { method: "POST", signal });
       const data = await res.json();
+      if (signal?.aborted) return;
       if (!data.ok) {
         setErrorCode(data.code || null);
         setError(data.error || "Share link not found or expired");
@@ -231,20 +245,41 @@ export default function ShareViewerPage() {
           await loadFolderContents(data.node.id);
         }
       }
-    } catch {
-      setError("Failed to open share link");
+    } catch (err: any) {
+      if (err?.name !== "AbortError") {
+        setError("Failed to open share link");
+      }
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) {
+        setLoading(false);
+      }
     }
   };
 
   useEffect(() => {
-    if (token) fetchShareInfo();
+    if (!token) return;
+    const controller = new AbortController();
+    setShareData(null);
+    setIsUnlocked(false);
+    setFolderNodes([]);
+    setBreadcrumbs([]);
+    setCurrentFolderId(null);
+    setPreviewFile(null);
+    setPassword("");
+    setOtpSent(false);
+    setOtpCode("");
+    setPasswordError("");
+    setOtpError("");
+    fetchShareInfo(controller.signal);
+    return () => {
+      controller.abort();
+      folderAbortRef.current?.abort();
+    };
   }, [token]);
 
-  // If unlocked becomes true after initial render, load folder if needed
+  // If unlocked becomes true after initial render, load folder only if not already loaded by fetchShareInfo
   useEffect(() => {
-    if (isUnlocked && shareData?.node?.type === "folder" && folderNodes.length === 0) {
+    if (isUnlocked && shareData?.node?.type === "folder" && folderNodes.length === 0 && !folderLoading) {
       loadFolderContents(currentFolderId || shareData.node.id);
     }
   }, [isUnlocked, shareData?.node?.id]);
@@ -310,8 +345,7 @@ export default function ShareViewerPage() {
       });
       const data = await res.json();
       if (data.ok) {
-        setIsUnlocked(true);
-        fetchShareInfo();
+        await fetchShareInfo();
       } else {
         setPasswordError(data.error || "Incorrect password");
       }
@@ -352,8 +386,7 @@ export default function ShareViewerPage() {
       });
       const data = await res.json();
       if (data.ok) {
-        setIsUnlocked(true);
-        fetchShareInfo();
+        await fetchShareInfo();
       } else {
         setOtpError(data.error || "Invalid verification code");
       }
@@ -367,7 +400,9 @@ export default function ShareViewerPage() {
       const target = folderNodes.find((n) => n.id === folderId);
       const folderName = target?.name || "Folder";
       loadFolderContents(folderId);
-      setBreadcrumbs((prev) => [...prev, { id: folderId, name: folderName }]);
+      setBreadcrumbs((prev) =>
+        prev.some((b) => b.id === folderId) ? prev : [...prev, { id: folderId, name: folderName }]
+      );
     },
     [folderNodes]
   );
@@ -429,9 +464,11 @@ export default function ShareViewerPage() {
         name: file.name,
         category: file.category,
         mime: file.contentType,
+        size: file.size,
         sizeFormatted: file.sizeFormatted,
         updatedAt: file.lastModified,
         contentUrl: `/api/s/${token}/nodes/${file.id}/content?disposition=inline`,
+        downloadUrl: canDl ? `/api/s/${token}/nodes/${file.id}/content?disposition=attachment` : undefined,
         allowDownload: canDl,
         downloadRestricted: Boolean(file.downloadRestricted || !canDl),
       });
@@ -450,9 +487,11 @@ export default function ShareViewerPage() {
           name: c.name,
           category: c.category,
           mime: c.mime,
+          size: c.size,
           sizeFormatted: c.sizeFormatted,
           updatedAt: c.updatedAt,
           contentUrl: `/api/s/${token}/nodes/${c.id}/content?disposition=inline`,
+          downloadUrl: canDl ? `/api/s/${token}/nodes/${c.id}/content?disposition=attachment` : undefined,
           allowDownload: canDl,
           downloadRestricted: Boolean(c.downloadRestricted || !canDl),
         };
@@ -697,7 +736,7 @@ export default function ShareViewerPage() {
           {canDownloadRoot ? (
             node.type === "file" ? (
               <button
-                onClick={() => downloadFile(downloadUrl, node.name)}
+                onClick={() => downloadFile(downloadUrl, node.name, node.size)}
                 className="inline-flex items-center gap-2 px-3 sm:px-4 py-2 rounded-xl bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white text-xs font-semibold shadow-lg shadow-red-600/30 transition-all hover:scale-105 active:scale-95 cursor-pointer"
               >
                 <Download className="w-4 h-4" />
@@ -740,7 +779,7 @@ export default function ShareViewerPage() {
 
                 <div className="flex items-center gap-1 flex-wrap min-w-0">
                   {breadcrumbs.map((b, idx) => (
-                    <React.Fragment key={b.id}>
+                    <React.Fragment key={`${idx}-${b.id}`}>
                       {idx > 0 && <ChevronRight className="w-3.5 h-3.5 text-slate-400 dark:text-zinc-600 shrink-0" />}
                       <button
                         type="button"
@@ -925,6 +964,7 @@ export default function ShareViewerPage() {
                   <ImageViewer
                     src={contentUrl}
                     filename={node.name}
+                    fileSize={node.size}
                     allowDownload={canDownloadRoot}
                     streamTicketUrl={`/api/s/${token}/nodes/${node.id}/stream-ticket`}
                     downloadUrl={canDownloadRoot ? downloadUrl : undefined}
@@ -953,6 +993,7 @@ export default function ShareViewerPage() {
                 <PdfViewer
                   src={contentUrl}
                   filename={node.name}
+                  fileSize={node.size}
                   allowDownload={canDownloadRoot}
                   streamTicketUrl={`/api/s/${token}/nodes/${node.id}/stream-ticket`}
                   downloadUrl={canDownloadRoot ? downloadUrl : undefined}
@@ -1022,7 +1063,7 @@ export default function ShareViewerPage() {
                   </div>
                   {canDownloadRoot ? (
                     <button
-                      onClick={() => downloadFile(downloadUrl, node.name)}
+                      onClick={() => downloadFile(downloadUrl, node.name, node.size)}
                       className="mt-2 px-6 py-2.5 rounded-xl bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white text-xs font-semibold shadow-lg shadow-red-500/25 transition-transform hover:scale-105 active:scale-95 cursor-pointer inline-flex items-center gap-2"
                     >
                       <Download className="w-4 h-4" />

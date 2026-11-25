@@ -8,6 +8,9 @@ import { reconcileClusterStorage } from "@/lib/storage/allocator";
 import { logAudit } from "@/lib/audit";
 import { okResponse, errorResponse, UnauthorizedError } from "@/lib/http";
 
+export const maxDuration = 60;
+export const dynamic = "force-dynamic";
+
 const batchSchema = z.object({
   action: z.enum(["trash", "delete"]).default("trash"),
   ids: z.array(z.string().min(1)).min(1),

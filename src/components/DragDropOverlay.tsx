@@ -34,19 +34,25 @@ export const DragDropOverlay: React.FC<DragDropOverlayProps> = ({
           const traverseEntry = async (entry: any, path = ""): Promise<void> => {
             if (entry.isFile) {
               await new Promise<void>((resolve) => {
-                entry.file((file: File) => {
-                  Object.defineProperty(file, "webkitRelativePath", {
-                    value: path ? `${path}/${file.name}` : file.name,
-                  });
-                  files.push(file);
-                  resolve();
-                });
+                entry.file(
+                  (file: File) => {
+                    Object.defineProperty(file, "webkitRelativePath", {
+                      value: path ? `${path}/${file.name}` : file.name,
+                    });
+                    files.push(file);
+                    resolve();
+                  },
+                  () => resolve()
+                );
               });
             } else if (entry.isDirectory) {
               const dirReader = entry.createReader();
               const readEntries = async (): Promise<any[]> => {
                 return new Promise((resolve) => {
-                  dirReader.readEntries((entries: any[]) => resolve(entries));
+                  dirReader.readEntries(
+                    (entries: any[]) => resolve(entries),
+                    () => resolve([])
+                  );
                 });
               };
 
@@ -75,7 +81,11 @@ export const DragDropOverlay: React.FC<DragDropOverlayProps> = ({
 
         if (e.dataTransfer?.files?.length && onFilesDropped) {
           onFilesDropped(Array.from(e.dataTransfer.files));
+          return;
         }
+
+        // Reset overlay state even if non-file content (e.g. text/URL) was dropped
+        onDragLeave?.();
       }}
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-md p-8 animate-in fade-in duration-200"
     >

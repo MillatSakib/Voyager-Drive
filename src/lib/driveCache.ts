@@ -148,7 +148,7 @@ export function computeCountsFromSnapshot(snapshot: DriveSnapshot): Record<strin
   let starredCount = 0;
 
   for (const n of snapshot.nodes) {
-    if (n.isStarred) starredCount++;
+    if (n.status === "ready" && n.isStarred) starredCount++;
     if (n.status === "trashed") {
       trashCount++;
     } else if (n.status === "ready" && n.type === "file") {
@@ -366,6 +366,22 @@ function adjustStatsByBytes(stats: StorageStats | null, deltaBytes: number): Sto
   };
 }
 
+function mapSharedSubfolders(
+  subfolders: Record<string, SharedSubfolderCacheEntry>,
+  transform: (nodes: CachedDriveNode[], folderId: string) => CachedDriveNode[]
+): Record<string, SharedSubfolderCacheEntry> {
+  const keys = Object.keys(subfolders);
+  if (keys.length === 0) return subfolders;
+  const next: Record<string, SharedSubfolderCacheEntry> = {};
+  for (const k of keys) {
+    next[k] = {
+      ...subfolders[k],
+      nodes: transform(subfolders[k].nodes, k),
+    };
+  }
+  return next;
+}
+
 export function upsertNodesInSnapshot(
   snapshot: DriveSnapshot,
   incomingNodes: CachedDriveNode[]
@@ -373,8 +389,23 @@ export function upsertNodesInSnapshot(
   if (incomingNodes.length === 0) return snapshot;
   const existingMap = new Map(snapshot.nodes.map((n) => [n.id, n]));
   let addedBytes = 0;
+  let nextSubfolders = snapshot.sharedSubfolders;
 
   for (const node of incomingNodes) {
+    const targetSharedFolder =
+      node.parentId && nextSubfolders[node.parentId] ? nextSubfolders[node.parentId] : null;
+    if (targetSharedFolder && !existingMap.has(node.id)) {
+      const withoutDup = targetSharedFolder.nodes.filter((c) => c.id !== node.id);
+      nextSubfolders = {
+        ...nextSubfolders,
+        [node.parentId!]: {
+          ...targetSharedFolder,
+          nodes: [...withoutDup, node],
+        },
+      };
+      continue;
+    }
+
     const prev = existingMap.get(node.id);
     if (!prev && node.type === "file") {
       addedBytes += node.size;
@@ -385,6 +416,7 @@ export function upsertNodesInSnapshot(
   return {
     ...snapshot,
     nodes: recomputeEffectiveRestrictions(Array.from(existingMap.values())),
+    sharedSubfolders: nextSubfolders,
     stats: adjustStatsByBytes(snapshot.stats, addedBytes),
   };
 }
@@ -396,14 +428,13 @@ export function renameNodeInSnapshot(
   updatedAt?: string
 ): DriveSnapshot {
   const ts = updatedAt || new Date().toISOString();
+  const renameList = (list: CachedDriveNode[]) =>
+    list.map((n) => (n.id === nodeId ? { ...n, name: newName, updatedAt: ts } : n));
   return {
     ...snapshot,
-    nodes: snapshot.nodes.map((n) =>
-      n.id === nodeId ? { ...n, name: newName, updatedAt: ts } : n
-    ),
-    sharedNodes: snapshot.sharedNodes.map((n) =>
-      n.id === nodeId ? { ...n, name: newName, updatedAt: ts } : n
-    ),
+    nodes: renameList(snapshot.nodes),
+    sharedNodes: renameList(snapshot.sharedNodes),
+    sharedSubfolders: mapSharedSubfolders(snapshot.sharedSubfolders, (list) => renameList(list)),
   };
 }
 
@@ -412,10 +443,13 @@ export function toggleStarInSnapshot(
   nodeId: string,
   isStarred: boolean
 ): DriveSnapshot {
+  const starList = (list: CachedDriveNode[]) =>
+    list.map((n) => (n.id === nodeId ? { ...n, isStarred } : n));
   return {
     ...snapshot,
-    nodes: snapshot.nodes.map((n) => (n.id === nodeId ? { ...n, isStarred } : n)),
-    sharedNodes: snapshot.sharedNodes.map((n) => (n.id === nodeId ? { ...n, isStarred } : n)),
+    nodes: starList(snapshot.nodes),
+    sharedNodes: starList(snapshot.sharedNodes),
+    sharedSubfolders: mapSharedSubfolders(snapshot.sharedSubfolders, (list) => starList(list)),
   };
 }
 
@@ -486,6 +520,9 @@ export function trashNodesInSnapshot(snapshot: DriveSnapshot, ids: string[]): Dr
   return {
     ...snapshot,
     nodes: updated,
+    sharedSubfolders: mapSharedSubfolders(snapshot.sharedSubfolders, (list) =>
+      list.filter((n) => !idSet.has(n.id) && !n.ancestors.some((anc) => idSet.has(anc)))
+    ),
   };
 }
 
@@ -539,14 +576,19 @@ export function deleteNodesInSnapshot(snapshot: DriveSnapshot, ids: string[]): D
   return {
     ...snapshot,
     nodes: remaining,
+    sharedSubfolders: mapSharedSubfolders(snapshot.sharedSubfolders, (list) =>
+      list.filter((n) => !idSet.has(n.id) && !n.ancestors.some((anc) => idSet.has(anc)))
+    ),
     stats: adjustStatsByBytes(snapshot.stats, -freedBytes),
   };
 }
 
 export function emptyTrashInSnapshot(snapshot: DriveSnapshot): DriveSnapshot {
   let freedBytes = 0;
+  const trashedIds = new Set<string>();
   const remaining = snapshot.nodes.filter((n) => {
     if (n.status === "trashed") {
+      trashedIds.add(n.id);
       if (n.type === "file") freedBytes += n.size;
       return false;
     }
@@ -556,6 +598,14 @@ export function emptyTrashInSnapshot(snapshot: DriveSnapshot): DriveSnapshot {
   return {
     ...snapshot,
     nodes: remaining,
+    sharedSubfolders: mapSharedSubfolders(snapshot.sharedSubfolders, (list) =>
+      list.filter(
+        (n) =>
+          n.status !== "trashed" &&
+          !trashedIds.has(n.id) &&
+          !n.ancestors.some((anc) => trashedIds.has(anc))
+      )
+    ),
     stats: adjustStatsByBytes(snapshot.stats, -freedBytes),
   };
 }

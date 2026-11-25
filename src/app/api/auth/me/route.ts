@@ -1,6 +1,6 @@
 import { NextRequest } from "next/server";
 import { z } from "zod";
-import { validateSession } from "@/lib/auth/session";
+import { validateSession, getSessionTokenFromRequest, attachSessionCookie } from "@/lib/auth/session";
 import { collections } from "@/lib/db";
 import { okResponse, errorResponse, UnauthorizedError } from "@/lib/http";
 import { env } from "@/lib/env";
@@ -16,7 +16,7 @@ export async function GET(req: NextRequest) {
     const now = Date.now();
     const remainingSessionSeconds = Math.max(0, Math.round((session.expiresAt.getTime() - now) / 1000));
 
-    return okResponse(
+    const res = okResponse(
       {
         user: {
           id: user._id.toString(),
@@ -32,6 +32,13 @@ export async function GET(req: NextRequest) {
       200,
       { "Cache-Control": "no-store" }
     );
+
+    const token = await getSessionTokenFromRequest(req);
+    if (token) {
+      attachSessionCookie(res, token);
+    }
+
+    return res;
   } catch (err) {
     return errorResponse(err);
   }
@@ -58,7 +65,7 @@ export async function PATCH(req: NextRequest) {
     const body = await req.json();
     const { name, preferences } = updateMeSchema.parse(body);
 
-    const update: any = { updatedAt: new Date() };
+    const update: Record<string, unknown> = { updatedAt: new Date() };
     if (name) update.name = name.trim();
     if (preferences) {
       if (preferences.volume !== undefined) {

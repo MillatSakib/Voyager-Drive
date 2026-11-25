@@ -23,6 +23,12 @@ class ChunkLruCache {
   }
 
   set(key: string, buffer: Buffer): void {
+    const existing = this.cache.get(key);
+    if (existing) {
+      this.currentSizeBytes = Math.max(0, this.currentSizeBytes - existing.size);
+      this.cache.delete(key);
+    }
+
     const size = buffer.length;
     if (size > this.maxSizeBytes) return; // Chunk larger than entire cache
 
@@ -53,6 +59,16 @@ class ChunkLruCache {
       lastAccessed: Date.now(),
     });
     this.currentSizeBytes += size;
+  }
+
+  deleteByFileId(fileId: string): void {
+    const prefix = `${fileId}:`;
+    for (const [key, entry] of this.cache.entries()) {
+      if (key.startsWith(prefix)) {
+        this.currentSizeBytes = Math.max(0, this.currentSizeBytes - entry.size);
+        this.cache.delete(key);
+      }
+    }
   }
 
   clear(): void {

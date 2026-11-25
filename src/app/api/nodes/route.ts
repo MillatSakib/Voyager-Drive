@@ -7,9 +7,13 @@ import {
   resolveEffectiveDownloadRestrictedMap,
   resolveShareChildrenDownloadMap,
 } from "@/lib/nodes/repo";
-import { okResponse, errorResponse, UnauthorizedError } from "@/lib/http";
+import { okResponse, errorResponse, UnauthorizedError, BadRequestError } from "@/lib/http";
 import { formatBytes, formatDate } from "@/lib/utils";
 import { collections, NodeDoc } from "@/lib/db";
+import { scheduleStaleUploadSweep } from "@/lib/jobs/cleanup";
+
+export const maxDuration = 60;
+export const dynamic = "force-dynamic";
 
 async function formatSharedNodes(
   sharedItems: Awaited<ReturnType<typeof listSharedWithMe>>,
@@ -104,6 +108,8 @@ export async function GET(req: NextRequest) {
     const auth = await validateSession(req);
     if (!auth) throw new UnauthorizedError("Not authenticated");
 
+    scheduleStaleUploadSweep();
+
     const url = new URL(req.url);
     const snapshot = url.searchParams.get("snapshot") === "1";
     const parentIdParam = url.searchParams.get("parentId");
@@ -137,17 +143,21 @@ export async function GET(req: NextRequest) {
       const counts: Record<string, number> = {};
       let allCount = 0;
       let trashCount = 0;
+      let readyStarCount = 0;
       for (const n of allUserNodes) {
         if (n.status === "trashed") {
           trashCount++;
-        } else if (n.status === "ready" && n.type === "file") {
-          counts[n.category] = (counts[n.category] || 0) + 1;
-          allCount++;
+        } else if (n.status === "ready") {
+          if (starSet.has(n._id.toString())) readyStarCount++;
+          if (n.type === "file") {
+            counts[n.category] = (counts[n.category] || 0) + 1;
+            allCount++;
+          }
         }
       }
       counts["all"] = allCount;
       counts["media"] = (counts["video"] || 0) + (counts["audio"] || 0);
-      counts["starred"] = starSet.size;
+      counts["starred"] = readyStarCount;
       counts["trash"] = trashCount;
       counts["shared"] = sharedItems.length;
 
@@ -160,8 +170,29 @@ export async function GET(req: NextRequest) {
 
     let parentId: ObjectId | null = null;
     if (parentIdParam && parentIdParam !== "null" && parentIdParam !== "root") {
+      if (!ObjectId.isValid(parentIdParam)) {
+        throw new BadRequestError("Invalid parent folder ID");
+      }
       parentId = new ObjectId(parentIdParam);
     }
+
+    const computeReadyStarCount = async (
+      starIdSet: Set<string>,
+      sharedItemsList: Awaited<ReturnType<typeof listSharedWithMe>>
+    ) => {
+      const nodesColRef = await collections.nodes();
+      const starredOwnedIds = Array.from(starIdSet).map((s) => new ObjectId(s));
+      const readyOwnedStars =
+        starredOwnedIds.length > 0
+          ? await nodesColRef.countDocuments({
+              _id: { $in: starredOwnedIds },
+              ownerId: auth.user._id,
+              status: "ready",
+            })
+          : 0;
+      const readySharedStars = sharedItemsList.filter((s) => starIdSet.has(s.node._id.toString())).length;
+      return readyOwnedStars + readySharedStars;
+    };
 
     if (view === "shared" || category === "shared") {
       const sharedItems = await listSharedWithMe(auth.user.email, auth.user._id);
@@ -187,7 +218,7 @@ export async function GET(req: NextRequest) {
       });
       counts["all"] = allCount;
       counts["media"] = (counts["video"] || 0) + (counts["audio"] || 0);
-      counts["starred"] = starSet.size;
+      counts["starred"] = await computeReadyStarCount(starSet, sharedItems);
       counts["trash"] = await nodesCol.countDocuments({ ownerId: auth.user._id, status: "trashed" });
       counts["shared"] = sharedItems.length;
 
@@ -221,6 +252,7 @@ export async function GET(req: NextRequest) {
       ])
       .toArray();
 
+    const sharedItems = await listSharedWithMe(auth.user.email, auth.user._id);
     const counts: Record<string, number> = {};
     let allCount = 0;
     countAgg.forEach((c: any) => {
@@ -229,9 +261,9 @@ export async function GET(req: NextRequest) {
     });
     counts["all"] = allCount;
     counts["media"] = (counts["video"] || 0) + (counts["audio"] || 0);
-    counts["starred"] = starSet.size;
+    counts["starred"] = await computeReadyStarCount(starSet, sharedItems);
     counts["trash"] = await nodesCol.countDocuments({ ownerId: auth.user._id, status: "trashed" });
-    counts["shared"] = (await listSharedWithMe(auth.user.email, auth.user._id)).length;
+    counts["shared"] = sharedItems.length;
 
     return okResponse({ nodes: formatted, counts });
   } catch (err) {

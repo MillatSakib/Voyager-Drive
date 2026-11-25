@@ -32,11 +32,13 @@ import { isPdfFile } from "@/lib/pdfjs";
 export interface PreviewItem {
   id: string;
   name: string;
+  size?: number;
   sizeFormatted: string;
   category: "image" | "video" | "audio" | "document" | "archive" | "code" | "other" | "folder";
   mime?: string;
   updatedAt?: string;
   contentUrl?: string;
+  downloadUrl?: string;
   isStarred?: boolean;
   allowDownload?: boolean;
   downloadRestricted?: boolean;
@@ -63,7 +65,6 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
   const [isLoadingText, setIsLoadingText] = useState(false);
   const [copied, setCopied] = useState(false);
   const [isWrapped, setIsWrapped] = useState<boolean>(() => getInitialTextWrapPreference());
-  const videoRef = useRef<HTMLVideoElement>(null);
 
   useEffect(() => {
     setIsWrapped(getInitialTextWrapPreference());
@@ -84,13 +85,17 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
 
   const contentUrl = file?.contentUrl || (file ? `/api/nodes/${file.id}/content?disposition=inline` : "");
   const canDownload = file ? !file.downloadRestricted && file.allowDownload !== false : false;
-  const downloadUrl = file && canDownload ? `/api/nodes/${file.id}/content?disposition=attachment` : "";
+  const downloadUrl =
+    file && canDownload
+      ? file.downloadUrl || `/api/nodes/${file.id}/content?disposition=attachment`
+      : "";
 
   // Reset transforms when file changes
   useEffect(() => {
     setZoom(1);
     setRotation(0);
     setTextContent(null);
+    setCopied(false);
 
     if (!file?.id) return;
 
@@ -135,22 +140,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
         controller.abort();
       };
     }
-
-    // Restore video position from local storage
-    if (file.category === "video") {
-      const savedPos = localStorage.getItem(`pos_${file.id}`);
-      if (savedPos && videoRef.current) {
-        videoRef.current.currentTime = parseFloat(savedPos);
-      }
-    }
   }, [file?.id, contentUrl, canDownload]);
-
-  // Save video playback position on pause / unmount
-  const handleVideoTimeUpdate = () => {
-    if (file && videoRef.current) {
-      localStorage.setItem(`pos_${file.id}`, videoRef.current.currentTime.toString());
-    }
-  };
 
   // Keyboard navigation, Ctrl+S block when restricted, and escape
   useEffect(() => {
@@ -194,8 +184,10 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
     if (isImage) {
       return (
         <ImageViewer
+          key={file.id}
           src={contentUrl}
           filename={file.name}
+          fileSize={file.size}
           allowDownload={canDownload}
           downloadUrl={canDownload ? downloadUrl : undefined}
           fitParent
@@ -207,6 +199,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
     if (file.category === "video") {
       return (
         <VideoPlayer
+          key={file.id}
           src={contentUrl}
           filename={file.name}
           allowDownload={canDownload}
@@ -220,6 +213,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
       return (
         <div className="m-auto w-full flex items-center justify-center">
           <AudioPlayer
+            key={file.id}
             src={contentUrl}
             filename={file.name}
             sizeFormatted={file.sizeFormatted}
@@ -233,8 +227,10 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
     if (isPdf) {
       return (
         <PdfViewer
+          key={file.id}
           src={contentUrl}
           filename={file.name}
+          fileSize={file.size}
           allowDownload={canDownload}
           downloadUrl={canDownload ? downloadUrl : undefined}
           fitParent
@@ -315,7 +311,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
         </div>
         {canDownload ? (
           <button
-            onClick={() => downloadFile(downloadUrl, file.name)}
+            onClick={() => downloadFile(downloadUrl, file.name, file.size)}
             className="mt-3 inline-flex items-center gap-2 px-6 py-2.5 rounded-xl bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white text-sm font-semibold shadow-lg shadow-red-600/30 transition-all hover:scale-105 cursor-pointer"
           >
             <Download className="w-4 h-4" />
@@ -367,7 +363,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
             )}
             {canDownload ? (
               <button
-                onClick={() => downloadFile(downloadUrl, file.name)}
+                onClick={() => downloadFile(downloadUrl, file.name, file.size)}
                 className="p-2 text-slate-500 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-white rounded-xl hover:bg-slate-200/60 dark:hover:bg-white/[0.08] transition-colors cursor-pointer"
                 title="Download"
               >
@@ -444,7 +440,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
           <div className="flex items-center gap-2">
             {canDownload ? (
               <button
-                onClick={() => downloadFile(downloadUrl, file.name)}
+                onClick={() => downloadFile(downloadUrl, file.name, file.size)}
                 className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white font-medium shadow-md shadow-red-600/25 transition-colors cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5" />

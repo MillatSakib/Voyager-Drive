@@ -46,7 +46,10 @@ export interface UploadProgressItem {
   name: string;
   size: number;
   sizeFormatted: string;
+  uploadedBytes: number;
+  speed: number;
   progress: number;
   status: "pending" | "uploading" | "completed" | "error";
+  phase?: "starting" | "uploading" | "finalizing";
   error?: string;
 }

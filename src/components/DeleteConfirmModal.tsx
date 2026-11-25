@@ -37,18 +37,22 @@ export const DeleteConfirmModal: React.FC<DeleteConfirmModalProps> = ({
   }, [isOpen]);
 
   useEffect(() => {
+    if (!isOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (!isOpen) return;
       if (e.key === "Escape" && !loading) {
         onClose();
       } else if (e.key === "Enter" && !loading) {
         e.preventDefault();
-        handleDelete();
+        setLoading(true);
+        Promise.resolve(onConfirm())
+          .then(() => onClose())
+          .catch(() => {})
+          .finally(() => setLoading(false));
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isOpen, loading]);
+  }, [isOpen, loading, onConfirm, onClose]);
 
   if (!isOpen) return null;
 

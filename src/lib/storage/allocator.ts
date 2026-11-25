@@ -1,10 +1,11 @@
 import { ObjectId } from "mongodb";
-import { collections, BucketDoc } from "../db";
+import { collections, BucketDoc, UserDoc } from "../db";
 import { env } from "../env";
 import { InsufficientCapacityError } from "../http";
 
 export interface AllocationContext {
   ownerId?: ObjectId;
+  ownerRole?: UserDoc["role"];
   fileId?: string;
   chunkIndex?: number;
   totalChunks?: number;
@@ -16,6 +17,18 @@ export interface AllocationContext {
 export interface ReservedAllocation {
   bucket: BucketDoc;
   slot: number;
+}
+
+async function incrementNextSlot(
+  bucketsCol: Awaited<ReturnType<typeof collections.buckets>>,
+  bucketId: ObjectId
+): Promise<number> {
+  const slotUpdate = await bucketsCol.findOneAndUpdate(
+    { _id: bucketId },
+    { $inc: { nextSlot: 1 } },
+    { returnDocument: "before" }
+  );
+  return slotUpdate?.nextSlot ?? 0;
 }
 
 export async function reserveChunkStorage(
@@ -30,28 +43,33 @@ export async function reserveChunkStorage(
     query._id = { $nin: ctx.excludeBucketIds.map((id) => new ObjectId(id)) };
   }
 
+  let activeBuckets: BucketDoc[];
   if (ctx.ownerId) {
-    const usersCol = await collections.users();
-    const user = await usersCol.findOne({ _id: ctx.ownerId });
-    const isSystemAdmin = user && (user.role === "owner" || user.role === "admin");
-
-    if (isSystemAdmin) {
-      query.$or = [
-        { ownerId: ctx.ownerId },
-        { ownerId: { $exists: false } },
-        { ownerId: null },
-      ];
+    let isSystemAdmin = false;
+    if (ctx.ownerRole) {
+      isSystemAdmin = ctx.ownerRole === "owner" || ctx.ownerRole === "admin";
     } else {
-      const userBuckets = await bucketsCol.find({ ...query, ownerId: ctx.ownerId }).toArray();
-      if (userBuckets.length > 0) {
-        query.ownerId = ctx.ownerId;
-      } else {
-        query.$or = [{ ownerId: { $exists: false } }, { ownerId: null }];
-      }
+      const usersCol = await collections.users();
+      const user = await usersCol.findOne({ _id: ctx.ownerId }, { projection: { role: 1 } });
+      isSystemAdmin = Boolean(user && (user.role === "owner" || user.role === "admin"));
     }
+
+    query.$or = [
+      { ownerId: ctx.ownerId },
+      { ownerId: { $exists: false } },
+      { ownerId: null },
+    ];
+    const allMatching = await bucketsCol.find(query).toArray();
+    if (isSystemAdmin) {
+      activeBuckets = allMatching;
+    } else {
+      const userBuckets = allMatching.filter((b) => b.ownerId?.equals(ctx.ownerId!));
+      activeBuckets = userBuckets.length > 0 ? userBuckets : allMatching.filter((b) => !b.ownerId);
+    }
+  } else {
+    activeBuckets = await bucketsCol.find(query).toArray();
   }
 
-  const activeBuckets = await bucketsCol.find(query).toArray();
   if (!activeBuckets || activeBuckets.length === 0) {
     throw new InsufficientCapacityError(
       "No active storage buckets connected to your account. Please add a Cloudflare R2 bucket first."
@@ -59,7 +77,7 @@ export async function reserveChunkStorage(
   }
 
   // Filter candidates having sufficient space
-  let candidates = activeBuckets.filter(
+  const candidates = activeBuckets.filter(
     (b) => b.usedBytes + b.reservedBytes + cipherSize <= b.capacityBytes
   );
 
@@ -87,6 +105,38 @@ export async function reserveChunkStorage(
 
   // Attempt atomic reservation sequentially through ordered candidates
   for (const candidate of candidates) {
+    // Fast single-round-trip path when freeSlots is empty (common case during uploads)
+    if (!candidate.freeSlots || candidate.freeSlots.length === 0) {
+      const reservedAt = new Date();
+      const before = await bucketsCol.findOneAndUpdate(
+        {
+          _id: candidate._id,
+          status: "active",
+          $expr: {
+            $lte: [{ $add: ["$usedBytes", "$reservedBytes", cipherSize] }, "$capacityBytes"],
+          },
+        },
+        {
+          $inc: { reservedBytes: cipherSize, nextSlot: 1 },
+          $set: { lastReservedAt: reservedAt },
+        },
+        { returnDocument: "before" }
+      );
+
+      if (before) {
+        return {
+          bucket: {
+            ...before,
+            reservedBytes: before.reservedBytes + cipherSize,
+            nextSlot: (before.nextSlot ?? 0) + 1,
+            lastReservedAt: reservedAt,
+          },
+          slot: before.nextSlot ?? 0,
+        };
+      }
+      continue;
+    }
+
     const updated = await bucketsCol.findOneAndUpdate(
       {
         _id: candidate._id,
@@ -97,30 +147,22 @@ export async function reserveChunkStorage(
       },
       {
         $inc: { reservedBytes: cipherSize },
+        $set: { lastReservedAt: new Date() },
       },
       { returnDocument: "after" }
     );
 
     if (updated) {
-      // Allocate stable slot for sector map
-      let slot = 0;
-      if (updated.freeSlots && updated.freeSlots.length > 0) {
-        // Pop from freeSlots
-        const popped = await bucketsCol.findOneAndUpdate(
-          { _id: candidate._id, "freeSlots.0": { $exists: true } },
-          { $pop: { freeSlots: -1 } },
-          { returnDocument: "before" }
-        );
-        slot = popped?.freeSlots?.[0] ?? updated.nextSlot;
-      } else {
-        // Increment nextSlot
-        const slotUpdate = await bucketsCol.findOneAndUpdate(
-          { _id: candidate._id },
-          { $inc: { nextSlot: 1 } },
-          { returnDocument: "before" }
-        );
-        slot = slotUpdate?.nextSlot ?? 0;
-      }
+      // Allocate stable slot atomically: prefer popping freeSlots, fall back to atomic $inc nextSlot
+      const popped = await bucketsCol.findOneAndUpdate(
+        { _id: candidate._id, "freeSlots.0": { $exists: true } },
+        { $pop: { freeSlots: -1 } },
+        { returnDocument: "before" }
+      );
+      const slot =
+        popped?.freeSlots && popped.freeSlots.length > 0
+          ? popped.freeSlots[0]
+          : await incrementNextSlot(bucketsCol, candidate._id);
 
       return {
         bucket: updated,
@@ -134,20 +176,18 @@ export async function reserveChunkStorage(
 
 export async function commitChunkStorage(bucketId: ObjectId, cipherSize: number): Promise<void> {
   const bucketsCol = await collections.buckets();
-  await bucketsCol.updateOne(
-    { _id: bucketId },
+  await bucketsCol.updateOne({ _id: bucketId }, [
     {
-      $inc: {
-        reservedBytes: -cipherSize,
-        usedBytes: cipherSize,
+      $set: {
+        reservedBytes: {
+          $max: [0, { $subtract: [{ $ifNull: ["$reservedBytes", 0] }, cipherSize] }],
+        },
+        usedBytes: {
+          $max: [0, { $add: [{ $ifNull: ["$usedBytes", 0] }, cipherSize] }],
+        },
       },
-    }
-  );
-  // Guarantee reservedBytes never stays negative
-  await bucketsCol.updateOne(
-    { _id: bucketId, reservedBytes: { $lt: 0 } },
-    { $set: { reservedBytes: 0 } }
-  );
+    },
+  ]);
 }
 
 export async function releaseChunkStorage(
@@ -156,18 +196,15 @@ export async function releaseChunkStorage(
   slot?: number
 ): Promise<void> {
   const bucketsCol = await collections.buckets();
-  const update: any = {
-    $inc: { reservedBytes: -cipherSize },
+  const setStage: Record<string, unknown> = {
+    reservedBytes: {
+      $max: [0, { $subtract: [{ $ifNull: ["$reservedBytes", 0] }, cipherSize] }],
+    },
   };
   if (slot !== undefined) {
-    update.$push = { freeSlots: slot };
+    setStage.freeSlots = { $setUnion: [{ $ifNull: ["$freeSlots", []] }, [slot]] };
   }
-  await bucketsCol.updateOne({ _id: bucketId }, update);
-  // Guarantee reservedBytes never stays negative
-  await bucketsCol.updateOne(
-    { _id: bucketId, reservedBytes: { $lt: 0 } },
-    { $set: { reservedBytes: 0 } }
-  );
+  await bucketsCol.updateOne({ _id: bucketId }, [{ $set: setStage }]);
 }
 
 export async function freeCommittedChunkStorage(
@@ -176,18 +213,15 @@ export async function freeCommittedChunkStorage(
   slot?: number
 ): Promise<void> {
   const bucketsCol = await collections.buckets();
-  const update: any = {
-    $inc: { usedBytes: -cipherSize },
+  const setStage: Record<string, unknown> = {
+    usedBytes: {
+      $max: [0, { $subtract: [{ $ifNull: ["$usedBytes", 0] }, cipherSize] }],
+    },
   };
   if (slot !== undefined) {
-    update.$push = { freeSlots: slot };
+    setStage.freeSlots = { $setUnion: [{ $ifNull: ["$freeSlots", []] }, [slot]] };
   }
-  await bucketsCol.updateOne({ _id: bucketId }, update);
-  // Guarantee usedBytes never stays negative
-  await bucketsCol.updateOne(
-    { _id: bucketId, usedBytes: { $lt: 0 } },
-    { $set: { usedBytes: 0 } }
-  );
+  await bucketsCol.updateOne({ _id: bucketId }, [{ $set: setStage }]);
 }
 
 export async function reconcileClusterStorage(): Promise<void> {
@@ -195,28 +229,35 @@ export async function reconcileClusterStorage(): Promise<void> {
     const chunksCol = await collections.chunks();
     const bucketsCol = await collections.buckets();
 
-    const allChunks = await chunksCol.find({ kind: "data" }).toArray();
+    // Count all physical non-missing copies (data + thumb) so thumbnails and corrupt copies are accounted
+    const allChunks = await chunksCol.find({ kind: { $in: ["data", "thumb"] } }).toArray();
     const bucketUsage = new Map<string, number>();
 
     for (const chunk of allChunks) {
       for (const copy of chunk.copies) {
-        if (copy.state === "ok") {
+        if (copy.state !== "missing") {
           const bId = copy.bucketId.toString();
           bucketUsage.set(bId, (bucketUsage.get(bId) || 0) + (chunk.cipherSize || 0));
         }
       }
     }
 
+    const staleReserveCutoff = Date.now() - 5 * 60_000;
     const buckets = await bucketsCol.find({}).toArray();
     for (const b of buckets) {
       const actualUsed = bucketUsage.get(b._id.toString()) || 0;
-      const cleanReserved = Math.max(0, b.reservedBytes || 0);
+      const lastReservedMs = b.lastReservedAt ? new Date(b.lastReservedAt).getTime() : 0;
+      const isStaleReservation = (b.reservedBytes || 0) > 0 && lastReservedMs <= staleReserveCutoff;
+      const cleanReserved = isStaleReservation ? 0 : Math.max(0, b.reservedBytes || 0);
       if (b.usedBytes !== actualUsed || b.reservedBytes !== cleanReserved) {
+        // Optimistic guard prevents overwriting concurrent chunk commits/reservations
         await bucketsCol.updateOne(
-          { _id: b._id },
+          { _id: b._id, usedBytes: b.usedBytes, reservedBytes: b.reservedBytes },
           { $set: { usedBytes: actualUsed, reservedBytes: cleanReserved } }
         );
       }
     }
-  } catch {}
+  } catch (err) {
+    console.warn("reconcileClusterStorage failed:", err);
+  }
 }

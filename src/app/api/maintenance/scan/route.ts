@@ -7,6 +7,9 @@ import { scanStorage } from "@/lib/storage/heal";
 import { logAudit } from "@/lib/audit";
 import { okResponse, errorResponse, UnauthorizedError, NotFoundError } from "@/lib/http";
 
+export const maxDuration = 60;
+export const dynamic = "force-dynamic";
+
 const scanSchema = z.object({
   bucketId: z.string().optional(),
   fileId: z.string().optional(),

@@ -71,12 +71,14 @@ export async function createSession(
   return { token, session };
 }
 
+const SESSION_COOKIE_MAX_AGE_SECONDS = Math.max(env.SESSION_ABSOLUTE_HOURS, 24 * 30) * 3600;
+
 const SESSION_COOKIE_OPTIONS = {
   httpOnly: true,
   secure: process.env.NODE_ENV === "production",
   sameSite: "lax" as const,
   path: "/",
-  maxAge: env.SESSION_ABSOLUTE_HOURS * 3600,
+  maxAge: SESSION_COOKIE_MAX_AGE_SECONDS,
 };
 
 export function attachSessionCookie(res: NextResponse, token: string): NextResponse {
@@ -91,7 +93,10 @@ export async function setSessionCookie(token: string): Promise<void> {
 
 export async function clearSessionCookie(): Promise<void> {
   const cookieStore = await cookies();
-  cookieStore.delete(SESSION_COOKIE_NAME);
+  cookieStore.set(SESSION_COOKIE_NAME, "", {
+    ...SESSION_COOKIE_OPTIONS,
+    maxAge: 0,
+  });
 }
 
 export async function getSessionTokenFromRequest(req?: NextRequest | Request): Promise<string | null> {
@@ -114,7 +119,10 @@ export async function getSessionTokenFromRequest(req?: NextRequest | Request): P
   }
 }
 
-export async function validateSession(req?: NextRequest): Promise<SessionContext | null> {
+export async function validateSession(
+  req?: NextRequest,
+  options?: { touchMinIntervalMs?: number }
+): Promise<SessionContext | null> {
   const token = await getSessionTokenFromRequest(req);
   if (!token) return null;
 
@@ -130,26 +138,26 @@ export async function validateSession(req?: NextRequest): Promise<SessionContext
     return null;
   }
 
-  // Check absolute lifetime
-  const absoluteExpiry = new Date(session.createdAt.getTime() + env.SESSION_ABSOLUTE_HOURS * 3600 * 1000);
-  if (now > absoluteExpiry) {
-    await sessionsCol.deleteOne({ _id: hashedId });
-    return null;
-  }
-
   const usersCol = await collections.users();
   const user = await usersCol.findOne({ _id: session.userId });
   if (!user || user.status === "disabled") {
+    await sessionsCol.deleteOne({ _id: hashedId }).catch(() => {});
     return null;
   }
 
-  // Slide idle timeout
-  const nextIdle = new Date(Math.min(now.getTime() + env.SESSION_IDLE_MINUTES * 60 * 1000, absoluteExpiry.getTime()));
-  await sessionsCol.updateOne(
-    { _id: hashedId },
-    { $set: { lastSeenAt: now, expiresAt: nextIdle } }
-  );
-  session.expiresAt = nextIdle;
+  // Slide idle timeout (expires after SESSION_IDLE_MINUTES when site is closed/unrefreshed;
+  // kept alive indefinitely while site remains open via heartbeat or activity)
+  const touchMinIntervalMs = options?.touchMinIntervalMs ?? 0;
+  const elapsedSinceLastSeen = now.getTime() - session.lastSeenAt.getTime();
+  if (touchMinIntervalMs <= 0 || elapsedSinceLastSeen >= touchMinIntervalMs) {
+    const nextIdle = new Date(now.getTime() + env.SESSION_IDLE_MINUTES * 60 * 1000);
+    await sessionsCol.updateOne(
+      { _id: hashedId },
+      { $set: { lastSeenAt: now, expiresAt: nextIdle } }
+    );
+    session.expiresAt = nextIdle;
+    session.lastSeenAt = now;
+  }
 
   return { session, user };
 }

@@ -4,6 +4,7 @@ import { ObjectId } from "mongodb";
 import { collections } from "@/lib/db";
 import { validateSession, revokeAllUserSessions } from "@/lib/auth/session";
 import { authorize } from "@/lib/authz";
+import { abortUpload } from "@/lib/storage/pipeline";
 import { logAudit } from "@/lib/audit";
 import { okResponse, errorResponse, UnauthorizedError, NotFoundError, ForbiddenError } from "@/lib/http";
 
@@ -46,8 +47,21 @@ export async function PATCH(
     if (status) {
       updateFields.status = status;
       if (status === "disabled") {
-        // Revoke all active sessions immediately
+        // Revoke all active sessions & shares and abort any in-progress uploads
         await revokeAllUserSessions(targetUser._id);
+        const sharesCol = await collections.shares();
+        await sharesCol.updateMany(
+          { ownerId: targetUser._id, revokedAt: null },
+          { $set: { revokedAt: new Date() } }
+        );
+        const uploadsCol = await collections.uploads();
+        const activeUploads = await uploadsCol
+          .find({ userId: targetUser._id })
+          .project({ _id: 1 })
+          .toArray();
+        for (const u of activeUploads) {
+          await abortUpload(u._id.toString(), targetUser._id).catch(() => {});
+        }
       }
     }
 

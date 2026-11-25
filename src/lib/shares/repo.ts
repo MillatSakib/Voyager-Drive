@@ -12,6 +12,56 @@ import { checkRateLimit } from "../auth/ratelimit";
 
 export const SHARE_SESSION_COOKIE = "share_sid";
 
+export function isShareCurrentlyActive(
+  share: Pick<
+    ShareDoc,
+    "revokedAt" | "expiresAt" | "maxViews" | "maxDownloads" | "viewCount" | "downloadCount"
+  >,
+  now = new Date()
+): boolean {
+  if (share.revokedAt) return false;
+  if (share.expiresAt && new Date(share.expiresAt) <= now) return false;
+  if (share.maxViews && share.viewCount >= share.maxViews) return false;
+  if (share.maxDownloads && share.downloadCount >= share.maxDownloads) return false;
+  return true;
+}
+
+export function buildActiveShareMongoFilter(now = new Date()): Record<string, unknown> {
+  return {
+    revokedAt: null,
+    $and: [
+      { $or: [{ expiresAt: null }, { expiresAt: { $exists: false } }, { expiresAt: { $gt: now } }] },
+    ],
+  };
+}
+
+export async function cleanupExpiredShares(retentionDays = 7): Promise<number> {
+  const sharesCol = await collections.shares();
+  const shareSessionsCol = await collections.shareSessions();
+  const otpsCol = await collections.otps();
+  const cutoff = new Date(Date.now() - retentionDays * 86400_000);
+
+  const stale = await sharesCol
+    .find({
+      $or: [
+        { revokedAt: { $lte: cutoff } },
+        { expiresAt: { $lte: cutoff } },
+      ],
+    })
+    .project<{ _id: ObjectId }>({ _id: 1 })
+    .limit(100)
+    .toArray();
+
+  if (stale.length === 0) return 0;
+  const ids = stale.map((s) => s._id);
+  await Promise.all([
+    shareSessionsCol.deleteMany({ shareId: { $in: ids } }),
+    otpsCol.deleteMany({ shareId: { $in: ids } }),
+  ]);
+  const res = await sharesCol.deleteMany({ _id: { $in: ids } });
+  return res.deletedCount;
+}
+
 export interface CreateShareParams {
   nodeId: ObjectId;
   ownerId: ObjectId;
@@ -180,23 +230,30 @@ export async function verifyShareOtp(
   const inputHash = hashToken(cleanCode);
 
   const otpsCol = await collections.otps();
-  const otpDoc = await otpsCol.findOne({
+  const now = new Date();
+  const consumed = await otpsCol.findOneAndDelete({
     shareId: share._id,
     email: cleanInput,
-    expiresAt: { $gt: new Date() },
+    codeHash: inputHash,
+    expiresAt: { $gt: now },
+    attempts: { $lt: 5 },
   });
-
-  if (!otpDoc || otpDoc.attempts >= 5) {
+  if (!consumed) {
+    const bumped = await otpsCol.findOneAndUpdate(
+      {
+        shareId: share._id,
+        email: cleanInput,
+        expiresAt: { $gt: now },
+        attempts: { $lt: 5 },
+      },
+      { $inc: { attempts: 1 } },
+      { returnDocument: "after" }
+    );
+    if (bumped && bumped.attempts >= 5) {
+      await otpsCol.deleteOne({ _id: bumped._id }).catch(() => {});
+    }
     throw new UnauthorizedError("Verification code is invalid or has expired");
   }
-
-  if (otpDoc.codeHash !== inputHash) {
-    await otpsCol.updateOne({ _id: otpDoc._id }, { $inc: { attempts: 1 } });
-    throw new UnauthorizedError("Verification code is invalid");
-  }
-
-  // Consume OTP
-  await otpsCol.deleteOne({ _id: otpDoc._id });
 
   // Create shareSession
   return await createShareSession(share._id, cleanInput);
@@ -252,7 +309,11 @@ export async function validateShareSession(
   const shareSessionsCol = await collections.shareSessions();
   const session = await shareSessionsCol.findOne({ _id: hashedId, shareId });
 
-  if (!session || new Date() > session.expiresAt) {
+  if (!session) {
+    return null;
+  }
+  if (new Date() > session.expiresAt) {
+    await shareSessionsCol.deleteOne({ _id: hashedId }).catch(() => {});
     return null;
   }
 

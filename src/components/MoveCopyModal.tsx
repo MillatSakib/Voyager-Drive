@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import {
   X,
   Folder,
@@ -55,6 +55,8 @@ export const MoveCopyModal: React.FC<MoveCopyModalProps> = ({
   const [newFolderName, setNewFolderName] = useState("");
   const [createLoading, setCreateLoading] = useState(false);
 
+  const folderFetchAbortRef = useRef<AbortController | null>(null);
+
   // Fetch folders in current directory (preferring in-memory JSON cache when available)
   const fetchFolders = async (folderId: string | null) => {
     if (cachedNodes) {
@@ -78,14 +80,19 @@ export const MoveCopyModal: React.FC<MoveCopyModalProps> = ({
       return;
     }
 
+    folderFetchAbortRef.current?.abort();
+    const controller = new AbortController();
+    folderFetchAbortRef.current = controller;
+
     try {
       setLoading(true);
       setError(null);
       const url = folderId
         ? `/api/nodes?parentId=${folderId}`
         : `/api/nodes?parentId=root`;
-      const res = await fetch(url);
+      const res = await fetch(url, { signal: controller.signal });
       const data = await res.json();
+      if (controller.signal.aborted) return;
       if (data.ok && Array.isArray(data.nodes)) {
         const folderList: FolderItem[] = data.nodes
           .filter((n: any) => n.type === "folder")
@@ -99,10 +106,14 @@ export const MoveCopyModal: React.FC<MoveCopyModalProps> = ({
       } else {
         setFolders([]);
       }
-    } catch {
-      setError("Failed to load folders");
+    } catch (err: any) {
+      if (err?.name !== "AbortError") {
+        setError("Failed to load folders");
+      }
     } finally {
-      setLoading(false);
+      if (folderFetchAbortRef.current === controller) {
+        setLoading(false);
+      }
     }
   };
 
@@ -115,7 +126,10 @@ export const MoveCopyModal: React.FC<MoveCopyModalProps> = ({
       setError(null);
       fetchFolders(null);
     }
-  }, [isOpen]);
+    return () => {
+      folderFetchAbortRef.current?.abort();
+    };
+  }, [isOpen, file?.id]);
 
   if (!isOpen || !file) return null;
 

@@ -69,21 +69,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [isHoveringTimeline, setIsHoveringTimeline] = useState(false);
   const [hoverTime, setHoverTime] = useState(0);
   const [hoverPosPercent, setHoverPosPercent] = useState(0);
+  const posStorageKey = `vid_pos_${src.replace(/\?.*$/, "")}`;
+  const restoredPosRef = useRef(false);
 
   useEffect(() => {
     setVideoError(ticketError);
   }, [ticketError]);
 
-  // Restore saved position
   useEffect(() => {
-    const saved = localStorage.getItem(`vid_pos_${filename}`);
-    if (saved && videoRef.current) {
-      const pos = parseFloat(saved);
-      if (!isNaN(pos) && pos > 0) {
-        videoRef.current.currentTime = pos;
-      }
-    }
-  }, [filename]);
+    restoredPosRef.current = false;
+  }, [posStorageKey]);
 
   // Restore saved volume preference & sync across players
   useEffect(() => {
@@ -145,12 +140,26 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     if (!videoRef.current) return;
     const curr = videoRef.current.currentTime;
     setCurrentTime(curr);
-    localStorage.setItem(`vid_pos_${filename}`, curr.toString());
+    try {
+      localStorage.setItem(posStorageKey, curr.toString());
+    } catch {}
   };
 
   const handleLoadedMetadata = () => {
-    if (videoRef.current) {
-      setDuration(videoRef.current.duration || 0);
+    if (!videoRef.current) return;
+    const dur = videoRef.current.duration || 0;
+    setDuration(dur);
+    if (!restoredPosRef.current) {
+      restoredPosRef.current = true;
+      try {
+        const saved = localStorage.getItem(posStorageKey);
+        if (saved) {
+          const pos = parseFloat(saved);
+          if (!isNaN(pos) && pos > 0 && (dur <= 0 || pos < dur - 1)) {
+            videoRef.current.currentTime = pos;
+          }
+        }
+      } catch {}
     }
   };
 
@@ -270,34 +279,40 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     } catch {}
   };
 
-  // Keyboard controls
+  // Keyboard controls (refs avoid churning global window listeners on every 1s timer/timeUpdate tick)
+  const keyActionsRef = useRef({ togglePlay, handleSkip, toggleMute, toggleFullscreen });
+  useEffect(() => {
+    keyActionsRef.current = { togglePlay, handleSkip, toggleMute, toggleFullscreen };
+  });
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (["input", "textarea"].includes((e.target as HTMLElement)?.tagName?.toLowerCase())) return;
+      const tag = (e.target as HTMLElement)?.tagName?.toLowerCase();
+      if (["input", "textarea", "select"].includes(tag)) return;
       if (!allowDownload && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
         e.preventDefault();
         return;
       }
       if (e.code === "Space" || e.key === "k") {
         e.preventDefault();
-        togglePlay();
+        keyActionsRef.current.togglePlay();
       } else if (e.key === "ArrowLeft") {
         e.preventDefault();
-        handleSkip(-5);
+        keyActionsRef.current.handleSkip(-5);
       } else if (e.key === "ArrowRight") {
         e.preventDefault();
-        handleSkip(5);
+        keyActionsRef.current.handleSkip(5);
       } else if (e.key === "m") {
         e.preventDefault();
-        toggleMute();
+        keyActionsRef.current.toggleMute();
       } else if (e.key === "f") {
         e.preventDefault();
-        toggleFullscreen();
+        keyActionsRef.current.toggleFullscreen();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  });
+  }, [allowDownload]);
 
   const progressPercent = duration > 0 ? (currentTime / duration) * 100 : 0;
 

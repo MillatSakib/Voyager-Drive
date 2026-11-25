@@ -7,9 +7,13 @@ import { authorize } from "@/lib/authz";
 import { encryptVault } from "@/lib/crypto/vault";
 import { getChunkStore } from "@/lib/storage";
 import { reconcileClusterStorage } from "@/lib/storage/allocator";
+import { scheduleStaleUploadSweep } from "@/lib/jobs/cleanup";
 import { env } from "@/lib/env";
 import { logAudit } from "@/lib/audit";
 import { okResponse, errorResponse, UnauthorizedError, ConflictError, BadRequestError } from "@/lib/http";
+
+export const maxDuration = 60;
+export const dynamic = "force-dynamic";
 
 export async function GET(req: NextRequest) {
   try {
@@ -21,6 +25,7 @@ export async function GET(req: NextRequest) {
     const showAll = url.searchParams.get("all") === "true" && isSystemAdmin;
 
     await reconcileClusterStorage();
+    scheduleStaleUploadSweep();
 
     const bucketsCol = await collections.buckets();
     const query: any = (showAll && isSystemAdmin)
@@ -150,6 +155,7 @@ export async function POST(req: NextRequest) {
     const store = getChunkStore();
     const probeRes = await store.probe(bucketRef);
     if (!probeRes.ok) {
+      store.dispose?.(bucketRef._id);
       throw new BadRequestError("Bucket probe failed: Unable to connect, upload, and read from bucket");
     }
 

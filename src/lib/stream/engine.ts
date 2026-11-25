@@ -52,8 +52,20 @@ export async function createContentStream(options: StreamChunkEngineOptions): Pr
   const store = getChunkStore();
   const bucketsCol = await collections.buckets();
 
+  const streamAbort = new AbortController();
+  const forwardAbort = () => streamAbort.abort();
+  if (signal?.aborted) {
+    streamAbort.abort();
+  } else {
+    signal?.addEventListener("abort", forwardAbort, { once: true });
+  }
+  const effectiveSignal = streamAbort.signal;
+
   // Helper to fetch and decrypt a single chunk
   const getDecryptedChunk = async (chunkIndex: number): Promise<Buffer> => {
+    if (effectiveSignal.aborted) {
+      throw new DOMException("Aborted", "AbortError");
+    }
     const cacheKey = `${node._id.toString()}:${chunkIndex}`;
     const cached = chunkCache.get(cacheKey);
     if (cached) return cached;
@@ -69,6 +81,9 @@ export async function createContentStream(options: StreamChunkEngineOptions): Pr
     let lastErr: any = null;
 
     for (const copy of chunkDoc.copies) {
+      if (effectiveSignal.aborted) {
+        throw new DOMException("Aborted", "AbortError");
+      }
       if (copy.state === "corrupt" || copy.state === "missing") continue;
       const bucket = await bucketsCol.findOne({ _id: copy.bucketId });
       if (!bucket || bucket.status === "offline") continue;
@@ -83,11 +98,12 @@ export async function createContentStream(options: StreamChunkEngineOptions): Pr
             credsEnc: bucket.credsEnc,
           },
           copy.objectKey,
-          signal
+          effectiveSignal
         );
         successfulCopy = copy;
         break;
       } catch (err) {
+        if (effectiveSignal.aborted) throw err;
         lastErr = err;
       }
     }
@@ -95,6 +111,9 @@ export async function createContentStream(options: StreamChunkEngineOptions): Pr
     // Resilient Fallback: If no "ok" copy was found, attempt any available copy
     if (!storedBuffer) {
       for (const copy of chunkDoc.copies) {
+        if (effectiveSignal.aborted) {
+          throw new DOMException("Aborted", "AbortError");
+        }
         const bucket = await bucketsCol.findOne({ _id: copy.bucketId });
         if (!bucket || bucket.status === "offline") continue;
 
@@ -108,13 +127,14 @@ export async function createContentStream(options: StreamChunkEngineOptions): Pr
               credsEnc: bucket.credsEnc,
             },
             copy.objectKey,
-            signal
+            effectiveSignal
           );
           if (storedBuffer) {
             successfulCopy = copy;
             break;
           }
         } catch (err) {
+          if (effectiveSignal.aborted) throw err;
           lastErr = err;
         }
       }
@@ -145,16 +165,23 @@ export async function createContentStream(options: StreamChunkEngineOptions): Pr
   };
 
   let currentChunkIdx = startChunkIdx;
+  let streamCancelled = false;
 
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
-      if (signal?.aborted || currentChunkIdx > endChunkIdx) {
-        controller.close();
+      if (streamCancelled || effectiveSignal.aborted || currentChunkIdx > endChunkIdx) {
+        signal?.removeEventListener("abort", forwardAbort);
+        try {
+          controller.close();
+        } catch {}
         return;
       }
 
       try {
         const plainChunk = await getDecryptedChunk(currentChunkIdx);
+        if (streamCancelled || effectiveSignal.aborted) {
+          return;
+        }
 
         // Byte offsets within this chunk
         const chunkStartByte = currentChunkIdx * chunkSize;
@@ -168,14 +195,22 @@ export async function createContentStream(options: StreamChunkEngineOptions): Pr
 
         currentChunkIdx++;
         if (currentChunkIdx > endChunkIdx) {
+          signal?.removeEventListener("abort", forwardAbort);
           controller.close();
         }
       } catch (err) {
-        controller.error(err);
+        signal?.removeEventListener("abort", forwardAbort);
+        if (!streamCancelled && !effectiveSignal.aborted) {
+          try {
+            controller.error(err);
+          } catch {}
+        }
       }
     },
     cancel() {
-      // Aborted stream
+      streamCancelled = true;
+      signal?.removeEventListener("abort", forwardAbort);
+      streamAbort.abort();
     },
   });
 }

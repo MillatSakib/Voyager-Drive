@@ -7,6 +7,9 @@ import { Readable } from "stream";
 import { logAudit } from "@/lib/audit";
 import { errorResponse, UnauthorizedError, NotFoundError, ForbiddenError } from "@/lib/http";
 
+export const maxDuration = 60;
+export const dynamic = "force-dynamic";
+
 export async function GET(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
@@ -31,7 +34,7 @@ export async function GET(
       throw new ForbiddenError("Download is restricted for this item");
     }
 
-    const zipNodeStream = await createZipStream(node);
+    const zipNodeStream = await createZipStream(node, req.signal);
     const webStream = Readable.toWeb(zipNodeStream) as ReadableStream<Uint8Array>;
 
     const safeAscii = node.name.replace(/[^a-zA-Z0-9._-]/g, "_");

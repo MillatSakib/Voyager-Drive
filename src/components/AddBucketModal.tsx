@@ -41,8 +41,8 @@ export const AddBucketModal: React.FC<AddBucketModalProps> = ({
   }, [isOpen]);
 
   useEffect(() => {
+    if (!isOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (!isOpen) return;
       if (e.key === "Escape") onClose();
     };
     window.addEventListener("keydown", handleKeyDown);

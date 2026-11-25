@@ -9,6 +9,9 @@ import { logAudit } from "@/lib/audit";
 import { okResponse, errorResponse, UnauthorizedError, NotFoundError } from "@/lib/http";
 import { formatBytes, formatDate } from "@/lib/utils";
 
+export const maxDuration = 60;
+export const dynamic = "force-dynamic";
+
 const copySchema = z.object({
   targetParentId: z.string().nullable().optional(),
 });

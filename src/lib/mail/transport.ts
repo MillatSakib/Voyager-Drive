@@ -19,6 +19,9 @@ export function getMailTransport(): Transporter {
     port: env.SMTP_PORT,
     secure: env.SMTP_SECURE,
     requireTLS: env.SMTP_REQUIRE_TLS,
+    connectionTimeout: 10_000,
+    greetingTimeout: 10_000,
+    socketTimeout: 20_000,
     auth: env.SMTP_USER
       ? {
           user: env.SMTP_USER,

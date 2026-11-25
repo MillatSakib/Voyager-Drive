@@ -49,6 +49,8 @@ export interface NodeDoc {
   status: "uploading" | "ready" | "trashed" | "deleting";
   trashedAt?: Date | null;
   trashRootId?: ObjectId | null;
+  cleanupLeaseUntil?: Date | null;
+  cleanupRetryCount?: number;
   size: number;
   mime: string;
   category: "folder" | "image" | "video" | "audio" | "document" | "archive" | "code" | "other";
@@ -105,6 +107,7 @@ export interface BucketDoc {
   nextSlot: number;
   freeSlots: number[];
   status: "active" | "readonly" | "offline";
+  lastReservedAt?: Date;
   lastProbeAt?: Date;
   lastProbeOk?: boolean;
   lastProbeMs?: number;
@@ -204,7 +207,17 @@ export interface EmailOutboxDoc {
   status: "queued" | "sending" | "sent" | "failed";
   attempts: number;
   nextAttemptAt: Date;
+  sendingAt?: Date;
   lastError?: string;
+  createdAt: Date;
+}
+
+export interface OrphanObjectDoc {
+  _id: ObjectId;
+  bucketId: ObjectId;
+  objectKey: string;
+  cipherSize: number;
+  slot?: number;
   createdAt: Date;
 }
 
@@ -225,24 +238,36 @@ let client: MongoClient | null = null;
 let clientPromise: Promise<MongoClient> | null = null;
 
 declare global {
-  // eslint-disable-next-line no-var
   var _mongoClientPromise: Promise<MongoClient> | undefined;
 }
+
+const MONGO_CLIENT_OPTIONS = {
+  maxPoolSize: 25,
+  minPoolSize: 0,
+  serverSelectionTimeoutMS: 10_000,
+  connectTimeoutMS: 10_000,
+} as const;
 
 export async function getMongoClient(): Promise<MongoClient> {
   if (client) return client;
 
+  const connectSafely = () => {
+    const instance = new MongoClient(env.MONGODB_URI, MONGO_CLIENT_OPTIONS);
+    return instance.connect().catch((err) => {
+      client = null;
+      clientPromise = null;
+      global._mongoClientPromise = undefined;
+      throw err;
+    });
+  };
+
   if (process.env.NODE_ENV === "development") {
     if (!global._mongoClientPromise) {
-      client = new MongoClient(env.MONGODB_URI);
-      global._mongoClientPromise = client.connect();
+      global._mongoClientPromise = connectSafely();
     }
     clientPromise = global._mongoClientPromise;
-  } else {
-    if (!clientPromise) {
-      client = new MongoClient(env.MONGODB_URI);
-      clientPromise = client.connect();
-    }
+  } else if (!clientPromise) {
+    clientPromise = connectSafely();
   }
 
   client = await clientPromise;
@@ -273,86 +298,165 @@ export const collections = {
   stars: () => getCollection<StarDoc>("stars"),
   auditLogs: () => getCollection<AuditLogDoc>("auditLogs"),
   emailOutbox: () => getCollection<EmailOutboxDoc>("emailOutbox"),
+  orphanObjects: () => getCollection<OrphanObjectDoc>("orphanObjects"),
   rateLimits: () => getCollection<RateLimitDoc>("rateLimits"),
   jobLocks: () => getCollection<JobLockDoc>("jobLocks"),
 };
 
-export async function ensureIndexes(): Promise<void> {
+async function safeIndexStep(label: string, fn: () => Promise<unknown>): Promise<void> {
   try {
-    const db = await getDb();
+    await fn();
+  } catch (err) {
+    console.error(`ensureIndexes step failed (${label}):`, err);
+  }
+}
 
-    // users
-    await db.collection("users").createIndex({ email: 1 }, { unique: true });
+export async function ensureIndexes(): Promise<void> {
+  const db = await getDb();
 
-    // sessions
-    await db.collection("sessions").createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
-    await db.collection("sessions").createIndex({ userId: 1 });
+  // users
+  await safeIndexStep("users.email", () => db.collection("users").createIndex({ email: 1 }, { unique: true }));
+  await safeIndexStep("users.status_createdAt", () => db.collection("users").createIndex({ status: 1, createdAt: 1 }));
 
-    // nodes
-    await db.collection("nodes").createIndex({ ownerId: 1, parentId: 1, status: 1, nameLower: 1 });
-    await db.collection("nodes").createIndex(
+  // sessions
+  await safeIndexStep("sessions.expiresAt", () =>
+    db.collection("sessions").createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 })
+  );
+  await safeIndexStep("sessions.userId", () => db.collection("sessions").createIndex({ userId: 1 }));
+
+  // nodes
+  await safeIndexStep("nodes.list", () =>
+    db.collection("nodes").createIndex({ ownerId: 1, parentId: 1, status: 1, nameLower: 1 })
+  );
+  await safeIndexStep("nodes.unique_name", () =>
+    db.collection("nodes").createIndex(
       { ownerId: 1, parentId: 1, nameLower: 1 },
       {
         unique: true,
         partialFilterExpression: { status: { $in: ["uploading", "ready"] } },
       }
+    )
+  );
+  await safeIndexStep("nodes.ancestors", () => db.collection("nodes").createIndex({ ancestors: 1 }));
+  await safeIndexStep("nodes.owner_trash", () =>
+    db.collection("nodes").createIndex({ ownerId: 1, status: 1, trashedAt: 1 })
+  );
+  await safeIndexStep("nodes.global_trash", () =>
+    db.collection("nodes").createIndex({ status: 1, trashedAt: 1 })
+  );
+  await safeIndexStep("nodes.trashRoot", () =>
+    db.collection("nodes").createIndex({ trashRootId: 1, ownerId: 1 })
+  );
+  await safeIndexStep("nodes.recent", () =>
+    db.collection("nodes").createIndex({ ownerId: 1, lastAccessedAt: 1 })
+  );
+  await safeIndexStep("nodes.status_updatedAt", () =>
+    db.collection("nodes").createIndex({ status: 1, updatedAt: 1 })
+  );
+
+  // chunks
+  await safeIndexStep("chunks.unique_coord", () =>
+    db.collection("chunks").createIndex({ fileId: 1, kind: 1, index: 1 }, { unique: true })
+  );
+  await safeIndexStep("chunks.bucketId", () => db.collection("chunks").createIndex({ "copies.bucketId": 1 }));
+  await safeIndexStep("chunks.state", () => db.collection("chunks").createIndex({ "copies.state": 1 }));
+
+  // buckets
+  await safeIndexStep("buckets.status", () => db.collection("buckets").createIndex({ status: 1 }));
+  await safeIndexStep("buckets.owner_status", () => db.collection("buckets").createIndex({ ownerId: 1, status: 1 }));
+  // Migrate legacy global { cloudAccountId, bucketName } index to per-owner uniqueness
+  await db.collection("buckets").dropIndex("cloudAccountId_1_bucketName_1").catch(() => {});
+  await safeIndexStep("buckets.owner_account_name", () =>
+    db.collection("buckets").createIndex({ ownerId: 1, cloudAccountId: 1, bucketName: 1 }, { unique: true })
+  );
+
+  // uploads: drop legacy TTL index so stale uploads are cleaned up with R2 chunks & bucket space
+  await safeIndexStep("uploads.drop_legacy_ttl", async () => {
+    const uploadIndexes = await db.collection("uploads").indexes().catch(() => []);
+    const legacyUploadTtl = uploadIndexes.find(
+      (idx) => idx.name === "expiresAt_1" && "expireAfterSeconds" in idx && idx.expireAfterSeconds !== undefined
     );
-    await db.collection("nodes").createIndex({ ancestors: 1 });
-    await db.collection("nodes").createIndex({ ownerId: 1, status: 1, trashedAt: 1 });
-    await db.collection("nodes").createIndex({ ownerId: 1, lastAccessedAt: 1 });
+    if (legacyUploadTtl) {
+      await db.collection("uploads").dropIndex("expiresAt_1").catch(() => {});
+    }
+  });
+  await safeIndexStep("uploads.expiresAt", () => db.collection("uploads").createIndex({ expiresAt: 1 }));
+  await safeIndexStep("uploads.nodeId", () => db.collection("uploads").createIndex({ nodeId: 1 }));
 
-    // chunks
-    await db.collection("chunks").createIndex({ fileId: 1, kind: 1, index: 1 }, { unique: true });
-    await db.collection("chunks").createIndex({ "copies.bucketId": 1 });
-    await db.collection("chunks").createIndex({ "copies.state": 1 });
+  // shares
+  await safeIndexStep("shares.tokenHash", () =>
+    db.collection("shares").createIndex({ tokenHash: 1 }, { unique: true })
+  );
+  await safeIndexStep("shares.nodeId", () => db.collection("shares").createIndex({ nodeId: 1 }));
+  await safeIndexStep("shares.email", () => db.collection("shares").createIndex({ email: 1 }));
+  await safeIndexStep("shares.accessedUserIds", () =>
+    db.collection("shares").createIndex({ accessedUserIds: 1 })
+  );
+  await safeIndexStep("shares.revoked_expires", () =>
+    db.collection("shares").createIndex({ revokedAt: 1, expiresAt: 1 })
+  );
 
-    // buckets
-    await db.collection("buckets").createIndex({ status: 1 });
-    await db.collection("buckets").createIndex({ ownerId: 1, status: 1 });
-    // Migrate legacy global { cloudAccountId, bucketName } index to per-owner uniqueness
-    await db.collection("buckets").dropIndex("cloudAccountId_1_bucketName_1").catch(() => {});
-    await db.collection("buckets").createIndex(
-      { ownerId: 1, cloudAccountId: 1, bucketName: 1 },
-      { unique: true }
-    );
+  // shareSessions
+  await safeIndexStep("shareSessions.expiresAt", () =>
+    db.collection("shareSessions").createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 })
+  );
+  await safeIndexStep("shareSessions.shareId", () =>
+    db.collection("shareSessions").createIndex({ shareId: 1 })
+  );
 
-    // uploads
-    await db.collection("uploads").createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+  // deletedShares tombstones (so shared links display a clean deleted-item page after purge)
+  await safeIndexStep("deletedShares.tokenHash", () =>
+    db.collection("deletedShares").createIndex({ tokenHash: 1 })
+  );
+  await safeIndexStep("deletedShares.expiresAt", () =>
+    db.collection("deletedShares").createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 })
+  );
 
-    // shares
-    await db.collection("shares").createIndex({ tokenHash: 1 }, { unique: true });
-    await db.collection("shares").createIndex({ nodeId: 1 });
-    await db.collection("shares").createIndex({ email: 1 });
+  // otps
+  await safeIndexStep("otps.expiresAt", () =>
+    db.collection("otps").createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 })
+  );
+  await safeIndexStep("otps.email_purpose", () =>
+    db.collection("otps").createIndex({ email: 1, purpose: 1 })
+  );
 
-    // shareSessions
-    await db.collection("shareSessions").createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+  // stars
+  await safeIndexStep("stars.user_node", () =>
+    db.collection("stars").createIndex({ userId: 1, nodeId: 1 }, { unique: true })
+  );
 
-    // deletedShares tombstones (so shared links display a clean deleted-item page after purge)
-    await db.collection("deletedShares").createIndex({ tokenHash: 1 });
-    await db.collection("deletedShares").createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+  // auditLogs
+  const retentionSeconds = (env.AUDIT_RETENTION_DAYS || 365) * 86400;
+  await safeIndexStep("auditLogs.ts_ttl", () =>
+    db.collection("auditLogs").createIndex({ ts: 1 }, { expireAfterSeconds: retentionSeconds })
+  );
+  await safeIndexStep("auditLogs.actor", () => db.collection("auditLogs").createIndex({ "actor.id": 1 }));
+  await safeIndexStep("auditLogs.nodeId", () => db.collection("auditLogs").createIndex({ nodeId: 1 }));
 
-    // otps
-    await db.collection("otps").createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
-    await db.collection("otps").createIndex({ email: 1, purpose: 1 });
+  // emailOutbox: expire completed/permanently-failed records after 14 days
+  await safeIndexStep("emailOutbox.status_nextAttempt", () =>
+    db.collection("emailOutbox").createIndex({ status: 1, nextAttemptAt: 1 })
+  );
+  await safeIndexStep("emailOutbox.ttl", () =>
+    db.collection("emailOutbox").createIndex(
+      { createdAt: 1 },
+      {
+        expireAfterSeconds: 14 * 86400,
+        partialFilterExpression: { status: { $in: ["sent", "failed"] } },
+      }
+    )
+  );
 
-    // stars
-    await db.collection("stars").createIndex({ userId: 1, nodeId: 1 }, { unique: true });
+  // orphanObjects
+  await safeIndexStep("orphanObjects.createdAt", () =>
+    db.collection("orphanObjects").createIndex({ createdAt: 1 })
+  );
 
-    // auditLogs
-    const retentionSeconds = (env.AUDIT_RETENTION_DAYS || 365) * 86400;
-    await db.collection("auditLogs").createIndex({ ts: 1 }, { expireAfterSeconds: retentionSeconds });
-    await db.collection("auditLogs").createIndex({ "actor.id": 1 });
-    await db.collection("auditLogs").createIndex({ nodeId: 1 });
-
-    // emailOutbox
-    await db.collection("emailOutbox").createIndex({ status: 1, nextAttemptAt: 1 });
-
-    // rateLimits
-    await db.collection("rateLimits").createIndex({ key: 1 }, { unique: true });
-    await db.collection("rateLimits").createIndex({ resetAt: 1 }, { expireAfterSeconds: 0 });
-
-    // jobLocks (primary key _id: jobName)
-  } catch (err) {
-    console.error("ensureIndexes error:", err);
-  }
+  // rateLimits
+  await safeIndexStep("rateLimits.key", () =>
+    db.collection("rateLimits").createIndex({ key: 1 }, { unique: true })
+  );
+  await safeIndexStep("rateLimits.resetAt", () =>
+    db.collection("rateLimits").createIndex({ resetAt: 1 }, { expireAfterSeconds: 0 })
+  );
 }
