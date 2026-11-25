@@ -169,6 +169,18 @@ export default function DrivePage() {
     hasActiveUploadRef.current = uploadQueue.some((u) => u.status === "uploading");
   }, [uploadQueue]);
 
+  // Browser default warning on refresh/close while uploading
+  const uploadActive = uploadQueue.some((u) => u.status === "uploading" || u.status === "pending");
+  useEffect(() => {
+    if (!uploadActive) return;
+    const h = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", h);
+    return () => window.removeEventListener("beforeunload", h);
+  }, [uploadActive]);
+
   const applySessionRemaining = useCallback((seconds: number | null | undefined) => {
     if (seconds === null || seconds === undefined) {
       sessionExpiresAtRef.current = null;

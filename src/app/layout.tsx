@@ -1,6 +1,7 @@
 import type { Metadata, Viewport } from "next";
 import { Poppins, Geist_Mono } from "next/font/google";
 import "./globals.css";
+import { DownloadDrawer } from "@/components/DownloadDrawer";
 
 const poppins = Poppins({
   variable: "--font-poppins",
@@ -82,6 +83,7 @@ export default function RootLayout({
         suppressHydrationWarning
       >
         {children}
+        <DownloadDrawer />
       </body>
     </html>
   );
