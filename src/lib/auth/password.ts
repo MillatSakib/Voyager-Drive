@@ -1,6 +1,14 @@
 import argon2 from "argon2";
 
+export const MIN_PASSWORD_LENGTH = 8;
+
 const COMMON_PASSWORDS = new Set([
+  "password",
+  "12345678",
+  "qwerty12",
+  "letmein1",
+  "voyagerdrive",
+  "voyager123",
   "password123456",
   "123456789012",
   "administrator12",
@@ -52,8 +60,8 @@ export async function verifyDummyPassword(): Promise<boolean> {
 }
 
 export function validatePasswordPolicy(password: string, email?: string): { valid: boolean; error?: string } {
-  if (password.length < 12) {
-    return { valid: false, error: "Password must be at least 12 characters long" };
+  if (password.length < MIN_PASSWORD_LENGTH) {
+    return { valid: false, error: `Password must be at least ${MIN_PASSWORD_LENGTH} characters long` };
   }
   if (email && password.toLowerCase() === email.toLowerCase()) {
     return { valid: false, error: "Password cannot be identical to your email address" };

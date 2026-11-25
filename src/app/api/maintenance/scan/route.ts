@@ -2,10 +2,10 @@ import { NextRequest } from "next/server";
 import { z } from "zod";
 import { ObjectId } from "mongodb";
 import { validateSession } from "@/lib/auth/session";
-import { authorize } from "@/lib/authz";
+import { collections } from "@/lib/db";
 import { scanStorage } from "@/lib/storage/heal";
 import { logAudit } from "@/lib/audit";
-import { okResponse, errorResponse, UnauthorizedError } from "@/lib/http";
+import { okResponse, errorResponse, UnauthorizedError, NotFoundError } from "@/lib/http";
 
 const scanSchema = z.object({
   bucketId: z.string().optional(),
@@ -18,17 +18,24 @@ export async function POST(req: NextRequest) {
     const auth = await validateSession(req);
     if (!auth) throw new UnauthorizedError("Not authenticated");
 
-    authorize(
-      { type: "user", id: auth.user._id, role: auth.user.role, email: auth.user.email },
-      "admin"
-    );
+    const isSystemAdmin = auth.user.role === "owner" || auth.user.role === "admin";
 
     const body = await req.json().catch(() => ({}));
     const parsed = scanSchema.parse(body);
 
+    const bucketId = parsed.bucketId ? new ObjectId(parsed.bucketId) : undefined;
+    if (bucketId && !isSystemAdmin) {
+      const bucketsCol = await collections.buckets();
+      const bucket = await bucketsCol.findOne({ _id: bucketId, ownerId: auth.user._id });
+      if (!bucket) {
+        throw new NotFoundError("Not found");
+      }
+    }
+
     const result = await scanStorage({
-      bucketId: parsed.bucketId ? new ObjectId(parsed.bucketId) : undefined,
+      bucketId,
       fileId: parsed.fileId ? new ObjectId(parsed.fileId) : undefined,
+      ownerId: isSystemAdmin ? undefined : auth.user._id,
       limit: parsed.limit,
     });
 

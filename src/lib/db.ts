@@ -152,9 +152,17 @@ export interface ShareSessionDoc {
   expiresAt: Date;
 }
 
+export interface DeletedShareDoc {
+  _id: ObjectId;
+  tokenHash: string;
+  itemType: "file" | "folder";
+  deletedAt: Date;
+  expiresAt: Date;
+}
+
 export interface OtpDoc {
   _id: ObjectId;
-  purpose: "share_access" | "password_reset" | "invite" | "login_mfa";
+  purpose: "share_access" | "password_reset" | "invite" | "login_mfa" | "signup_verify";
   userId?: ObjectId;
   shareId?: ObjectId;
   email: string;
@@ -193,7 +201,7 @@ export interface EmailOutboxDoc {
   to: string;
   template: string;
   payload: Record<string, unknown>;
-  status: "queued" | "sent" | "failed";
+  status: "queued" | "sending" | "sent" | "failed";
   attempts: number;
   nextAttemptAt: Date;
   lastError?: string;
@@ -260,6 +268,7 @@ export const collections = {
   uploads: () => getCollection<UploadDoc>("uploads"),
   shares: () => getCollection<ShareDoc>("shares"),
   shareSessions: () => getCollection<ShareSessionDoc>("shareSessions"),
+  deletedShares: () => getCollection<DeletedShareDoc>("deletedShares"),
   otps: () => getCollection<OtpDoc>("otps"),
   stars: () => getCollection<StarDoc>("stars"),
   auditLogs: () => getCollection<AuditLogDoc>("auditLogs"),
@@ -299,7 +308,13 @@ export async function ensureIndexes(): Promise<void> {
 
     // buckets
     await db.collection("buckets").createIndex({ status: 1 });
-    await db.collection("buckets").createIndex({ cloudAccountId: 1, bucketName: 1 }, { unique: true });
+    await db.collection("buckets").createIndex({ ownerId: 1, status: 1 });
+    // Migrate legacy global { cloudAccountId, bucketName } index to per-owner uniqueness
+    await db.collection("buckets").dropIndex("cloudAccountId_1_bucketName_1").catch(() => {});
+    await db.collection("buckets").createIndex(
+      { ownerId: 1, cloudAccountId: 1, bucketName: 1 },
+      { unique: true }
+    );
 
     // uploads
     await db.collection("uploads").createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
@@ -311,6 +326,10 @@ export async function ensureIndexes(): Promise<void> {
 
     // shareSessions
     await db.collection("shareSessions").createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+
+    // deletedShares tombstones (so shared links display a clean deleted-item page after purge)
+    await db.collection("deletedShares").createIndex({ tokenHash: 1 });
+    await db.collection("deletedShares").createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 
     // otps
     await db.collection("otps").createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });

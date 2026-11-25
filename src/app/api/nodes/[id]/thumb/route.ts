@@ -2,13 +2,13 @@ import { NextRequest, NextResponse } from "next/server";
 import sharp from "sharp";
 import { validateSession } from "@/lib/auth/session";
 import { authorize } from "@/lib/authz";
-import { getNodeById } from "@/lib/nodes/repo";
+import { getNodeById, isNodeDownloadRestrictedEffective } from "@/lib/nodes/repo";
 import { collections, ChunkDoc, ChunkCopy } from "@/lib/db";
 import { unwrapDek } from "@/lib/crypto/dek";
 import { decryptChunk, encryptChunk } from "@/lib/crypto/chunkcrypt";
 import { getChunkStore } from "@/lib/storage";
 import { reserveChunkStorage, commitChunkStorage } from "@/lib/storage/allocator";
-import { errorResponse, UnauthorizedError, NotFoundError } from "@/lib/http";
+import { errorResponse, UnauthorizedError, NotFoundError, ForbiddenError } from "@/lib/http";
 import crypto from "crypto";
 
 export async function GET(
@@ -30,6 +30,22 @@ export async function GET(
       "view",
       node
     );
+
+    const isRestricted = await isNodeDownloadRestrictedEffective(node);
+    if (isRestricted) {
+      const mode = req.headers.get("sec-fetch-mode");
+      const dest = req.headers.get("sec-fetch-dest");
+      const site = req.headers.get("sec-fetch-site");
+      if (mode === "navigate" || dest === "document") {
+        throw new ForbiddenError("Direct navigation is blocked for restricted items");
+      }
+      if (site && site !== "same-origin") {
+        throw new ForbiddenError("Cross-origin access is blocked for restricted items");
+      }
+      if (dest && dest !== "image") {
+        throw new ForbiddenError("Direct fetch is blocked for restricted thumbnails");
+      }
+    }
 
     const isImage =
       node.category === "image" ||
@@ -82,7 +98,10 @@ export async function GET(
           status: 200,
           headers: {
             "Content-Type": "image/webp",
-            "Cache-Control": "private, max-age=86400",
+            "Cache-Control": isRestricted
+              ? "private, no-store, no-cache, must-revalidate, max-age=0"
+              : "private, max-age=86400",
+            "Cross-Origin-Resource-Policy": "same-origin",
             "X-Content-Type-Options": "nosniff",
           },
         });
@@ -184,8 +203,11 @@ export async function GET(
       status: 200,
       headers: {
         "Content-Type": "image/webp",
-        "Cache-Control": "private, max-age=86400",
+        "Cache-Control": isRestricted
+          ? "private, no-store, no-cache, must-revalidate, max-age=0"
+          : "private, max-age=86400",
         "X-Content-Type-Options": "nosniff",
+        ...(isRestricted ? { "Cross-Origin-Resource-Policy": "same-origin" } : {}),
       },
     });
   } catch (err) {

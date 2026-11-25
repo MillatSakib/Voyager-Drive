@@ -10,6 +10,7 @@ import {
 } from "@/lib/nodes/repo";
 import { parseRange } from "@/lib/stream/range";
 import { createContentStream } from "@/lib/stream/engine";
+import { enforceRestrictedInlineMediaGuard } from "@/lib/stream/protect";
 import { logAudit } from "@/lib/audit";
 import { errorResponse, UnauthorizedError, NotFoundError, ForbiddenError } from "@/lib/http";
 import { getMimeTypeFromFilename, escapeRegex } from "@/lib/utils";
@@ -142,21 +143,43 @@ async function handleFileServing(
       effectiveMime = "application/octet-stream";
     }
 
+    const isDownloadRestricted = isAuthorizedViaShare
+      ? !shareAllowDownload
+      : await isNodeDownloadRestrictedEffective(node);
+
     if (dispositionParam === "attachment" || effectiveDisposition === "attachment") {
-      if (isAuthorizedViaShare) {
-        if (!shareAllowDownload) {
-          throw new ForbiddenError("Download not permitted for this shared file");
-        }
-      } else if (await isNodeDownloadRestrictedEffective(node)) {
-        throw new ForbiddenError("Download is restricted for this item");
+      if (isDownloadRestricted) {
+        throw new ForbiddenError(
+          isAuthorizedViaShare
+            ? "Download not permitted for this shared file"
+            : "Download is restricted for this item"
+        );
       }
     }
+
+    const rangeHeader = req.headers.get("range");
+    const streamGuard = isDownloadRestricted
+      ? await enforceRestrictedInlineMediaGuard({
+          req,
+          nodeId: node._id.toString(),
+          principalKey: `u:${auth.user._id.toString()}`,
+          effectiveMime,
+          fileSize: node.size,
+          rangeHeader,
+        })
+      : {};
 
     const headers = new Headers();
     headers.set("Content-Type", effectiveMime);
     headers.set("Content-Disposition", formatContentDisposition(node.name, effectiveDisposition));
     headers.set("X-Content-Type-Options", "nosniff");
-    headers.set("Cache-Control", "private, no-store");
+    headers.set(
+      "Cache-Control",
+      isDownloadRestricted
+        ? "private, no-store, no-cache, must-revalidate, max-age=0"
+        : "private, no-store"
+    );
+    headers.set("Cross-Origin-Resource-Policy", "same-origin");
     headers.set("Accept-Ranges", "bytes");
 
     // Safe sandbox CSP (SVG and other media sandboxed; PDF viewer requires frame-ancestors 'self')
@@ -177,11 +200,13 @@ async function handleFileServing(
       return new NextResponse(isHead ? null : new Uint8Array(0), { status: 200, headers });
     }
 
-    const rangeHeader = req.headers.get("range");
     const parsedRange = parseRange(rangeHeader, node.size);
 
     if (parsedRange) {
-      const { start, end } = parsedRange;
+      const start = parsedRange.start;
+      const end = streamGuard.maxSliceEnd
+        ? streamGuard.maxSliceEnd(start, parsedRange.end)
+        : parsedRange.end;
       const contentLength = end - start + 1;
 
       headers.set("Content-Range", `bytes ${start}-${end}/${node.size}`);

@@ -1,4 +1,4 @@
-const CACHE_NAME = "custom-drive-static-v2";
+const CACHE_NAME = "voyager-drive-static-v1";
 const STATIC_ASSETS = [
   "/manifest.json",
   "/icons/icon-192x192.png",

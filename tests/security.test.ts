@@ -10,9 +10,17 @@ import { checkRateLimit } from "../src/lib/auth/ratelimit";
 import { createSession, SESSION_COOKIE_NAME } from "../src/lib/auth/session";
 import { hashPassword } from "../src/lib/auth/password";
 import { listSharedWithMe, copyNode, createFolderNode } from "../src/lib/nodes/repo";
-import { createShare } from "../src/lib/shares/repo";
+import { createShare, SHARE_SESSION_COOKIE } from "../src/lib/shares/repo";
 import { POST as addBucketRoute } from "../src/app/api/admin/buckets/route";
 import { POST as disableTotpRoute } from "../src/app/api/auth/totp/disable/route";
+import { POST as streamTicketRoute } from "../src/app/api/nodes/[id]/stream-ticket/route";
+import { GET as nodeContentRoute } from "../src/app/api/nodes/[id]/content/route";
+import { GET as nodeThumbRoute } from "../src/app/api/nodes/[id]/thumb/route";
+import { POST as shareStreamTicketRoute } from "../src/app/api/s/[token]/nodes/[nodeId]/stream-ticket/route";
+import { GET as shareNodeContentRoute } from "../src/app/api/s/[token]/nodes/[nodeId]/content/route";
+import { initUpload, writeChunk, completeUpload } from "../src/lib/storage/pipeline";
+import { setChunkStore } from "../src/lib/storage";
+import { BucketDoc } from "../src/lib/db";
 
 describe("Phase 7: Security & Pen-Test Validation Suite", () => {
   const userAId = new ObjectId();
@@ -275,5 +283,608 @@ describe("Phase 7: Security & Pen-Test Validation Suite", () => {
       })
     );
     expect(okRes.status).toBe(200);
+  });
+
+  it("Restricted Video Protection: blocks un-ticketed, non-ranged, DevTools new-tab, console fetch(), and caps 206 slices", async () => {
+    const usersCol = await collections.users();
+    const bucketsCol = await collections.buckets();
+    const nodesCol = await collections.nodes();
+    const sharesCol = await collections.shares();
+    await usersCol.deleteMany({});
+    await bucketsCol.deleteMany({});
+    await nodesCol.deleteMany({});
+    await sharesCol.deleteMany({});
+
+    const memStoreMap = new Map<string, Buffer>();
+    setChunkStore({
+      async put(_b, key, data) {
+        memStoreMap.set(key, data);
+      },
+      async get(_b, key) {
+        const v = memStoreMap.get(key);
+        if (!v) throw new Error("Missing key " + key);
+        return v;
+      },
+      async head(_b, key) {
+        const v = memStoreMap.get(key);
+        return v ? { size: v.length } : null;
+      },
+      async delete(_b, key) {
+        memStoreMap.delete(key);
+      },
+      async probe() {
+        return { ok: true, ms: 1 };
+      },
+    });
+
+    const ownerDoc: UserDoc = {
+      _id: userAId,
+      email: "video-owner@example.com",
+      name: "Video Owner",
+      passwordHash: "hash",
+      role: "owner",
+      status: "active",
+      failedLogins: 0,
+      createdAt: new Date(),
+    };
+    await usersCol.insertOne(ownerDoc);
+
+    const bucketDoc: BucketDoc = {
+      _id: new ObjectId(),
+      ownerId: userAId,
+      label: "Video Bucket",
+      cloudAccountId: "acc-vid-1",
+      cloudAccountAlias: "Vid Acc",
+      bucketName: "vid-bucket",
+      endpoint: "https://acc-vid-1.r2.cloudflarestorage.com",
+      credsEnc: { iv: "00", ct: "00", tag: "00" },
+      capacityBytes: 100 * 1024 * 1024,
+      usedBytes: 0,
+      reservedBytes: 0,
+      nextSlot: 0,
+      freeSlots: [],
+      status: "active",
+      createdAt: new Date(),
+    };
+    await bucketsCol.insertOne(bucketDoc);
+
+    const videoPayload = Buffer.alloc(600 * 1024, 0x41); // 600 KiB video
+    const upload = await initUpload({
+      ownerId: userAId,
+      name: "protected-clip.mp4",
+      size: videoPayload.length,
+      mime: "video/mp4",
+    });
+    await writeChunk(upload.uploadId, 0, videoPayload, userAId);
+    await completeUpload(upload.uploadId, userAId);
+
+    // Restrict download on the video node
+    await nodesCol.updateOne(
+      { _id: new ObjectId(upload.nodeId) },
+      { $set: { downloadRestricted: true } }
+    );
+
+    const { token: sessionToken } = await createSession(ownerDoc, "127.0.0.1", "Mozilla/5.0-Test", true);
+
+    // 1. Direct request without stream ticket fails (403)
+    const noTicketRes = await nodeContentRoute(
+      new NextRequest(`http://localhost:3000/api/nodes/${upload.nodeId}/content?disposition=inline`, {
+        headers: {
+          cookie: `${SESSION_COOKIE_NAME}=${sessionToken}`,
+          "user-agent": "Mozilla/5.0-Test",
+          range: "bytes=0-",
+          "sec-fetch-site": "same-origin",
+          "sec-fetch-dest": "video",
+        },
+      }),
+      { params: Promise.resolve({ id: upload.nodeId }) }
+    );
+    expect(noTicketRes.status).toBe(403);
+
+    // Obtain ephemeral stream ticket via POST /stream-ticket
+    const ticketRes = await streamTicketRoute(
+      new NextRequest(`http://localhost:3000/api/nodes/${upload.nodeId}/stream-ticket`, {
+        method: "POST",
+        headers: {
+          cookie: `${SESSION_COOKIE_NAME}=${sessionToken}`,
+          "user-agent": "Mozilla/5.0-Test",
+        },
+      }),
+      { params: Promise.resolve({ id: upload.nodeId }) }
+    );
+    expect(ticketRes.status).toBe(200);
+    const { ticket } = await ticketRes.json();
+    expect(typeof ticket).toBe("string");
+
+    // 2. Full-file request without Range fails (403)
+    const noRangeRes = await nodeContentRoute(
+      new NextRequest(
+        `http://localhost:3000/api/nodes/${upload.nodeId}/content?disposition=inline&st=${encodeURIComponent(ticket)}`,
+        {
+          headers: {
+            cookie: `${SESSION_COOKIE_NAME}=${sessionToken}`,
+            "user-agent": "Mozilla/5.0-Test",
+            "sec-fetch-site": "same-origin",
+            "sec-fetch-dest": "video",
+          },
+        }
+      ),
+      { params: Promise.resolve({ id: upload.nodeId }) }
+    );
+    expect(noRangeRes.status).toBe(403);
+
+    // 3. DevTools "Open in new tab" (Sec-Fetch-Mode: navigate / Sec-Fetch-Dest: document) fails (403)
+    const newTabRes = await nodeContentRoute(
+      new NextRequest(
+        `http://localhost:3000/api/nodes/${upload.nodeId}/content?disposition=inline&st=${encodeURIComponent(ticket)}`,
+        {
+          headers: {
+            cookie: `${SESSION_COOKIE_NAME}=${sessionToken}`,
+            "user-agent": "Mozilla/5.0-Test",
+            range: "bytes=0-",
+            "sec-fetch-mode": "navigate",
+            "sec-fetch-dest": "document",
+            "sec-fetch-site": "same-origin",
+          },
+        }
+      ),
+      { params: Promise.resolve({ id: upload.nodeId }) }
+    );
+    expect(newTabRes.status).toBe(403);
+
+    // 4. DevTools Console fetch() (Sec-Fetch-Dest: empty) fails (403)
+    const consoleFetchRes = await nodeContentRoute(
+      new NextRequest(
+        `http://localhost:3000/api/nodes/${upload.nodeId}/content?disposition=inline&st=${encodeURIComponent(ticket)}`,
+        {
+          headers: {
+            cookie: `${SESSION_COOKIE_NAME}=${sessionToken}`,
+            "user-agent": "Mozilla/5.0-Test",
+            range: "bytes=0-",
+            "sec-fetch-site": "same-origin",
+            "sec-fetch-dest": "empty",
+          },
+        }
+      ),
+      { params: Promise.resolve({ id: upload.nodeId }) }
+    );
+    expect(consoleFetchRes.status).toBe(403);
+
+    // 5. Legitimate <video> request gets 206 Partial Content capped strictly below full size (200 KiB <= 512 KiB)
+    const validVideoRes = await nodeContentRoute(
+      new NextRequest(
+        `http://localhost:3000/api/nodes/${upload.nodeId}/content?disposition=inline&st=${encodeURIComponent(ticket)}`,
+        {
+          headers: {
+            cookie: `${SESSION_COOKIE_NAME}=${sessionToken}`,
+            "user-agent": "Mozilla/5.0-Test",
+            range: "bytes=0-",
+            "sec-fetch-site": "same-origin",
+            "sec-fetch-dest": "video",
+          },
+        }
+      ),
+      { params: Promise.resolve({ id: upload.nodeId }) }
+    );
+    expect(validVideoRes.status).toBe(206);
+    const returnedSlice = Buffer.from(await validVideoRes.arrayBuffer());
+    expect(returnedSlice.length).toBeLessThan(videoPayload.length);
+    expect(returnedSlice.length).toBe(200 * 1024);
+
+    // 6. Share viewer endpoint enforces the same strict protection when allowDownload is false
+    const { plainToken } = await createShare({
+      nodeId: new ObjectId(upload.nodeId),
+      ownerId: userAId,
+      kind: "public",
+      role: "viewer",
+      allowDownload: false,
+    });
+
+    const shareTicketRes = await shareStreamTicketRoute(
+      new NextRequest(`http://localhost:3000/api/s/${plainToken}/nodes/${upload.nodeId}/stream-ticket`, {
+        method: "POST",
+        headers: { "user-agent": "Mozilla/5.0-Share" },
+      }),
+      { params: Promise.resolve({ token: plainToken, nodeId: upload.nodeId }) }
+    );
+    expect(shareTicketRes.status).toBe(200);
+    const { ticket: shareTicket } = await shareTicketRes.json();
+    const shareCookie = shareTicketRes.cookies.get(SHARE_SESSION_COOKIE)?.value;
+    expect(typeof shareCookie).toBe("string");
+
+    // Console fetch() / address-bar paste on share fails (403)
+    const shareBlockedFetch = await shareNodeContentRoute(
+      new NextRequest(
+        `http://localhost:3000/api/s/${plainToken}/nodes/${upload.nodeId}/content?disposition=inline&st=${encodeURIComponent(shareTicket)}`,
+        {
+          headers: {
+            cookie: `${SHARE_SESSION_COOKIE}=${shareCookie}`,
+            "user-agent": "Mozilla/5.0-Share",
+            range: "bytes=0-",
+            "sec-fetch-site": "none",
+            "sec-fetch-dest": "empty",
+          },
+        }
+      ),
+      { params: Promise.resolve({ token: plainToken, nodeId: upload.nodeId }) }
+    );
+    expect(shareBlockedFetch.status).toBe(403);
+
+    // Valid <video> element on share plays with capped 206 Partial Content slice
+    const shareValidVideo = await shareNodeContentRoute(
+      new NextRequest(
+        `http://localhost:3000/api/s/${plainToken}/nodes/${upload.nodeId}/content?disposition=inline&st=${encodeURIComponent(shareTicket)}`,
+        {
+          headers: {
+            cookie: `${SHARE_SESSION_COOKIE}=${shareCookie}`,
+            "user-agent": "Mozilla/5.0-Share",
+            range: "bytes=0-",
+            "sec-fetch-site": "same-origin",
+            "sec-fetch-dest": "video",
+          },
+        }
+      ),
+      { params: Promise.resolve({ token: plainToken, nodeId: upload.nodeId }) }
+    );
+    expect(shareValidVideo.status).toBe(206);
+    const shareSlice = Buffer.from(await shareValidVideo.arrayBuffer());
+    expect(shareSlice.length).toBe(200 * 1024);
+  });
+
+  it("Restricted Non-Video Protection: enforces stream tickets, navigation/CORS/dest guards, and thumb headers across PDF, Image, SVG, Text", async () => {
+    const usersCol = await collections.users();
+    const bucketsCol = await collections.buckets();
+    const nodesCol = await collections.nodes();
+    const sharesCol = await collections.shares();
+    await usersCol.deleteMany({});
+    await bucketsCol.deleteMany({});
+    await nodesCol.deleteMany({});
+    await sharesCol.deleteMany({});
+
+    const memStoreMap = new Map<string, Buffer>();
+    setChunkStore({
+      async put(_b, key, data) {
+        memStoreMap.set(key, data);
+      },
+      async get(_b, key) {
+        const v = memStoreMap.get(key);
+        if (!v) throw new Error("Missing key " + key);
+        return v;
+      },
+      async head(_b, key) {
+        const v = memStoreMap.get(key);
+        return v ? { size: v.length } : null;
+      },
+      async delete(_b, key) {
+        memStoreMap.delete(key);
+      },
+      async probe() {
+        return { ok: true, ms: 1 };
+      },
+    });
+
+    const ownerDoc: UserDoc = {
+      _id: userAId,
+      email: "doc-owner@example.com",
+      name: "Doc Owner",
+      passwordHash: "hash",
+      role: "owner",
+      status: "active",
+      failedLogins: 0,
+      createdAt: new Date(),
+    };
+    await usersCol.insertOne(ownerDoc);
+
+    const otherDoc: UserDoc = {
+      _id: userBId,
+      email: "other-user@example.com",
+      name: "Other User",
+      passwordHash: "hash",
+      role: "member",
+      status: "active",
+      failedLogins: 0,
+      createdAt: new Date(),
+    };
+    await usersCol.insertOne(otherDoc);
+
+    const bucketDoc: BucketDoc = {
+      _id: new ObjectId(),
+      ownerId: userAId,
+      label: "Doc Bucket",
+      cloudAccountId: "acc-doc-1",
+      cloudAccountAlias: "Doc Acc",
+      bucketName: "doc-bucket",
+      endpoint: "https://acc-doc-1.r2.cloudflarestorage.com",
+      credsEnc: { iv: "00", ct: "00", tag: "00" },
+      capacityBytes: 100 * 1024 * 1024,
+      usedBytes: 0,
+      reservedBytes: 0,
+      nextSlot: 0,
+      freeSlots: [],
+      status: "active",
+      createdAt: new Date(),
+    };
+    await bucketsCol.insertOne(bucketDoc);
+
+    const sharpMod = (await import("sharp")).default;
+    const realPng = await sharpMod({
+      create: { width: 8, height: 8, channels: 3, background: { r: 220, g: 38, b: 38 } },
+    })
+      .png()
+      .toBuffer();
+
+    const createRestrictedFile = async (name: string, mime: string, buf: Buffer) => {
+      const up = await initUpload({ ownerId: userAId, name, size: buf.length, mime });
+      await writeChunk(up.uploadId, 0, buf, userAId);
+      await completeUpload(up.uploadId, userAId);
+      await nodesCol.updateOne({ _id: new ObjectId(up.nodeId) }, { $set: { downloadRestricted: true } });
+      return up.nodeId;
+    };
+
+    const pdfId = await createRestrictedFile("secret.pdf", "application/pdf", Buffer.from("%PDF-1.4\n%secret"));
+    const pngId = await createRestrictedFile("secret.png", "image/png", realPng);
+    const svgId = await createRestrictedFile(
+      "secret.svg",
+      "image/svg+xml",
+      Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>')
+    );
+    const txtId = await createRestrictedFile("notes.txt", "text/plain", Buffer.from("confidential text"));
+
+    const { token: sessionToken } = await createSession(ownerDoc, "127.0.0.1", "Mozilla/5.0-NonVid", true);
+    const { token: otherToken } = await createSession(otherDoc, "127.0.0.1", "Mozilla/5.0-NonVid", true);
+
+    const getTicket = async (id: string) => {
+      const res = await streamTicketRoute(
+        new NextRequest(`http://localhost:3000/api/nodes/${id}/stream-ticket`, {
+          method: "POST",
+          headers: { cookie: `${SESSION_COOKIE_NAME}=${sessionToken}`, "user-agent": "Mozilla/5.0-NonVid" },
+        }),
+        { params: Promise.resolve({ id }) }
+      );
+      expect(res.status).toBe(200);
+      const data = await res.json();
+      return data.ticket as string;
+    };
+
+    // 1. All restricted types reject un-ticketed inline access (403)
+    for (const id of [pdfId, pngId, svgId, txtId]) {
+      const noSt = await nodeContentRoute(
+        new NextRequest(`http://localhost:3000/api/nodes/${id}/content?disposition=inline`, {
+          headers: {
+            cookie: `${SESSION_COOKIE_NAME}=${sessionToken}`,
+            "user-agent": "Mozilla/5.0-NonVid",
+            "sec-fetch-site": "same-origin",
+          },
+        }),
+        { params: Promise.resolve({ id }) }
+      );
+      expect(noSt.status).toBe(403);
+    }
+
+    // 2. PDF enforces ticket UA/principal binding, blocks new-tab & cross-origin, and allows valid same-origin
+    const pdfTicket = await getTicket(pdfId);
+    const pdfWrongUa = await nodeContentRoute(
+      new NextRequest(`http://localhost:3000/api/nodes/${pdfId}/content?disposition=inline&st=${encodeURIComponent(pdfTicket)}`, {
+        headers: {
+          cookie: `${SESSION_COOKIE_NAME}=${sessionToken}`,
+          "user-agent": "curl/8.0",
+          "sec-fetch-site": "same-origin",
+        },
+      }),
+      { params: Promise.resolve({ id: pdfId }) }
+    );
+    expect(pdfWrongUa.status).toBe(403);
+
+    const pdfWrongUser = await nodeContentRoute(
+      new NextRequest(`http://localhost:3000/api/nodes/${pdfId}/content?disposition=inline&st=${encodeURIComponent(pdfTicket)}`, {
+        headers: {
+          cookie: `${SESSION_COOKIE_NAME}=${otherToken}`,
+          "user-agent": "Mozilla/5.0-NonVid",
+          "sec-fetch-site": "same-origin",
+        },
+      }),
+      { params: Promise.resolve({ id: pdfId }) }
+    );
+    expect(pdfWrongUser.status).toBe(404);
+
+    const pdfNavigate = await nodeContentRoute(
+      new NextRequest(`http://localhost:3000/api/nodes/${pdfId}/content?disposition=inline&st=${encodeURIComponent(pdfTicket)}`, {
+        headers: {
+          cookie: `${SESSION_COOKIE_NAME}=${sessionToken}`,
+          "user-agent": "Mozilla/5.0-NonVid",
+          "sec-fetch-mode": "navigate",
+          "sec-fetch-dest": "document",
+          "sec-fetch-site": "same-origin",
+        },
+      }),
+      { params: Promise.resolve({ id: pdfId }) }
+    );
+    expect(pdfNavigate.status).toBe(403);
+
+    const pdfCrossSite = await nodeContentRoute(
+      new NextRequest(`http://localhost:3000/api/nodes/${pdfId}/content?disposition=inline&st=${encodeURIComponent(pdfTicket)}`, {
+        headers: {
+          cookie: `${SESSION_COOKIE_NAME}=${sessionToken}`,
+          "user-agent": "Mozilla/5.0-NonVid",
+          "sec-fetch-site": "cross-site",
+        },
+      }),
+      { params: Promise.resolve({ id: pdfId }) }
+    );
+    expect(pdfCrossSite.status).toBe(403);
+
+    const pdfValid = await nodeContentRoute(
+      new NextRequest(`http://localhost:3000/api/nodes/${pdfId}/content?disposition=inline&st=${encodeURIComponent(pdfTicket)}`, {
+        headers: {
+          cookie: `${SESSION_COOKIE_NAME}=${sessionToken}`,
+          "user-agent": "Mozilla/5.0-NonVid",
+          "sec-fetch-site": "same-origin",
+          "sec-fetch-dest": "empty",
+        },
+      }),
+      { params: Promise.resolve({ id: pdfId }) }
+    );
+    expect(pdfValid.status).toBe(200);
+
+    // 3. Raster image blocks console fetch() (sec-fetch-dest: empty) & navigate even WITH valid ticket, allows <img>
+    const pngTicket = await getTicket(pngId);
+    const pngConsoleFetch = await nodeContentRoute(
+      new NextRequest(`http://localhost:3000/api/nodes/${pngId}/content?disposition=inline&st=${encodeURIComponent(pngTicket)}`, {
+        headers: {
+          cookie: `${SESSION_COOKIE_NAME}=${sessionToken}`,
+          "user-agent": "Mozilla/5.0-NonVid",
+          "sec-fetch-site": "same-origin",
+          "sec-fetch-dest": "empty",
+        },
+      }),
+      { params: Promise.resolve({ id: pngId }) }
+    );
+    expect(pngConsoleFetch.status).toBe(403);
+
+    const pngValidImg = await nodeContentRoute(
+      new NextRequest(`http://localhost:3000/api/nodes/${pngId}/content?disposition=inline&st=${encodeURIComponent(pngTicket)}`, {
+        headers: {
+          cookie: `${SESSION_COOKIE_NAME}=${sessionToken}`,
+          "user-agent": "Mozilla/5.0-NonVid",
+          "sec-fetch-site": "same-origin",
+          "sec-fetch-dest": "image",
+        },
+      }),
+      { params: Promise.resolve({ id: pngId }) }
+    );
+    expect(pngValidImg.status).toBe(200);
+
+    // 4. Restricted /thumb endpoint blocks navigate & console fetch(), sets strict no-store + CORP headers
+    const thumbBlockedNav = await nodeThumbRoute(
+      new NextRequest(`http://localhost:3000/api/nodes/${pngId}/thumb?w=360`, {
+        headers: {
+          cookie: `${SESSION_COOKIE_NAME}=${sessionToken}`,
+          "sec-fetch-mode": "navigate",
+          "sec-fetch-dest": "document",
+        },
+      }),
+      { params: Promise.resolve({ id: pngId }) }
+    );
+    expect(thumbBlockedNav.status).toBe(403);
+
+    const thumbBlockedFetch = await nodeThumbRoute(
+      new NextRequest(`http://localhost:3000/api/nodes/${pngId}/thumb?w=360`, {
+        headers: {
+          cookie: `${SESSION_COOKIE_NAME}=${sessionToken}`,
+          "sec-fetch-site": "same-origin",
+          "sec-fetch-dest": "empty",
+        },
+      }),
+      { params: Promise.resolve({ id: pngId }) }
+    );
+    expect(thumbBlockedFetch.status).toBe(403);
+
+    const thumbValid = await nodeThumbRoute(
+      new NextRequest(`http://localhost:3000/api/nodes/${pngId}/thumb?w=360`, {
+        headers: {
+          cookie: `${SESSION_COOKIE_NAME}=${sessionToken}`,
+          "sec-fetch-site": "same-origin",
+          "sec-fetch-dest": "image",
+        },
+      }),
+      { params: Promise.resolve({ id: pngId }) }
+    );
+    expect(thumbValid.status).toBe(200);
+    expect(thumbValid.headers.get("cache-control")).toContain("no-store");
+    expect(thumbValid.headers.get("cross-origin-resource-policy")).toBe("same-origin");
+
+    // 5. Restricted SVG & Text work with valid ticket & same-origin, block navigate
+    const svgTicket = await getTicket(svgId);
+    const txtTicket = await getTicket(txtId);
+    expect(
+      (
+        await nodeContentRoute(
+          new NextRequest(`http://localhost:3000/api/nodes/${svgId}/content?disposition=inline&st=${encodeURIComponent(svgTicket)}`, {
+            headers: {
+              cookie: `${SESSION_COOKIE_NAME}=${sessionToken}`,
+              "user-agent": "Mozilla/5.0-NonVid",
+              "sec-fetch-site": "same-origin",
+              "sec-fetch-dest": "empty",
+            },
+          }),
+          { params: Promise.resolve({ id: svgId }) }
+        )
+      ).status
+    ).toBe(200);
+    expect(
+      (
+        await nodeContentRoute(
+          new NextRequest(`http://localhost:3000/api/nodes/${txtId}/content?disposition=inline&st=${encodeURIComponent(txtTicket)}`, {
+            headers: {
+              cookie: `${SESSION_COOKIE_NAME}=${sessionToken}`,
+              "user-agent": "Mozilla/5.0-NonVid",
+              "sec-fetch-site": "same-origin",
+              "sec-fetch-dest": "empty",
+            },
+          }),
+          { params: Promise.resolve({ id: txtId }) }
+        )
+      ).status
+    ).toBe(200);
+
+    // 6. Share viewer endpoint also enforces stream tickets on restricted PDFs
+    const { plainToken: pdfShareToken } = await createShare({
+      nodeId: new ObjectId(pdfId),
+      ownerId: userAId,
+      kind: "public",
+      role: "viewer",
+      allowDownload: false,
+    });
+    const shareNoTicket = await shareNodeContentRoute(
+      new NextRequest(`http://localhost:3000/api/s/${pdfShareToken}/nodes/${pdfId}/content?disposition=inline`, {
+        headers: { "user-agent": "Mozilla/5.0-SharePdf", "sec-fetch-site": "same-origin" },
+      }),
+      { params: Promise.resolve({ token: pdfShareToken, nodeId: pdfId }) }
+    );
+    expect(shareNoTicket.status).toBe(403);
+
+    const shareTicketRes = await shareStreamTicketRoute(
+      new NextRequest(`http://localhost:3000/api/s/${pdfShareToken}/nodes/${pdfId}/stream-ticket`, {
+        method: "POST",
+        headers: { "user-agent": "Mozilla/5.0-SharePdf" },
+      }),
+      { params: Promise.resolve({ token: pdfShareToken, nodeId: pdfId }) }
+    );
+    expect(shareTicketRes.status).toBe(200);
+    const { ticket: sharePdfTicket } = await shareTicketRes.json();
+    const sharePdfCookie = shareTicketRes.cookies.get(SHARE_SESSION_COOKIE)?.value;
+
+    const shareValidPdf = await shareNodeContentRoute(
+      new NextRequest(
+        `http://localhost:3000/api/s/${pdfShareToken}/nodes/${pdfId}/content?disposition=inline&st=${encodeURIComponent(sharePdfTicket)}`,
+        {
+          headers: {
+            cookie: `${SHARE_SESSION_COOKIE}=${sharePdfCookie}`,
+            "user-agent": "Mozilla/5.0-SharePdf",
+            "sec-fetch-site": "same-origin",
+            "sec-fetch-dest": "empty",
+          },
+        }
+      ),
+      { params: Promise.resolve({ token: pdfShareToken, nodeId: pdfId }) }
+    );
+    expect(shareValidPdf.status).toBe(200);
+
+    // Cross-principal replay: share ticket cannot be used on owner endpoint even with owner's session
+    const crossPrincipalRes = await nodeContentRoute(
+      new NextRequest(
+        `http://localhost:3000/api/nodes/${pdfId}/content?disposition=inline&st=${encodeURIComponent(sharePdfTicket)}`,
+        {
+          headers: {
+            cookie: `${SESSION_COOKIE_NAME}=${sessionToken}`,
+            "user-agent": "Mozilla/5.0-SharePdf",
+            "sec-fetch-site": "same-origin",
+            "sec-fetch-dest": "empty",
+          },
+        }
+      ),
+      { params: Promise.resolve({ id: pdfId }) }
+    );
+    expect(crossPrincipalRes.status).toBe(403);
   });
 });

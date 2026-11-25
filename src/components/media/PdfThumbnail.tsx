@@ -3,11 +3,14 @@
 import React, { useEffect, useRef, useState } from "react";
 import { FileText } from "lucide-react";
 import { getCachedPdfThumbnail, getPdfFirstPageThumbnail } from "@/lib/pdfjs";
+import { useProtectedStreamUrl } from "@/lib/useProtectedStreamUrl";
 
 interface PdfThumbnailProps {
   src: string;
   alt: string;
   compact?: boolean;
+  allowDownload?: boolean;
+  streamTicketUrl?: string;
   onError?: () => void;
 }
 
@@ -18,12 +21,21 @@ export const PdfThumbnail: React.FC<PdfThumbnailProps> = ({
   src,
   alt,
   compact = false,
+  allowDownload = true,
+  streamTicketUrl,
   onError,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const [thumbUrl, setThumbUrl] = useState<string | null>(() => getCachedPdfThumbnail(src) ?? null);
   const [isVisible, setIsVisible] = useState<boolean>(() => Boolean(getCachedPdfThumbnail(src)));
   const [failed, setFailed] = useState(false);
+
+  const { resolvedSrc, error: ticketError } = useProtectedStreamUrl({
+    src,
+    allowDownload,
+    streamTicketUrl,
+    enabled: isVisible && !thumbUrl && !failed,
+  });
 
   // Sync if src changes
   useEffect(() => {
@@ -56,12 +68,19 @@ export const PdfThumbnail: React.FC<PdfThumbnailProps> = ({
     return () => observer.disconnect();
   }, [isVisible, thumbUrl, failed]);
 
-  // Generate page-1 thumbnail when visible
   useEffect(() => {
-    if (!isVisible || thumbUrl || failed) return;
+    if (ticketError && !failed) {
+      setFailed(true);
+      onError?.();
+    }
+  }, [ticketError, failed, onError]);
+
+  // Generate page-1 thumbnail when visible and protected URL is resolved
+  useEffect(() => {
+    if (!isVisible || !resolvedSrc || thumbUrl || failed) return;
     let active = true;
 
-    getPdfFirstPageThumbnail(src)
+    getPdfFirstPageThumbnail(resolvedSrc, 380, src)
       .then((url) => {
         if (!active) return;
         if (url) {
@@ -80,7 +99,7 @@ export const PdfThumbnail: React.FC<PdfThumbnailProps> = ({
     return () => {
       active = false;
     };
-  }, [isVisible, src, thumbUrl, failed, onError]);
+  }, [isVisible, resolvedSrc, src, thumbUrl, failed, onError]);
 
   if (failed) {
     return (

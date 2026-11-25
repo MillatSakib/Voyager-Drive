@@ -72,7 +72,7 @@ export async function POST(req: NextRequest) {
 
     await enqueueEmail(user.email, "otp", {
       code: emailOtp,
-      purpose: "logging in to your Custom Drive account",
+      purpose: "logging in to your VoyagerDrive account",
     });
 
     return okResponse({ message: "A new verification code has been sent to your email." });

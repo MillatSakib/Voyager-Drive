@@ -22,6 +22,7 @@ import {
 } from "lucide-react";
 import { formatDate, downloadFile } from "@/lib/utils";
 import { getInitialTextWrapPreference, saveTextWrapPreference } from "@/lib/mediaPreference";
+import { fetchProtectedStreamUrl } from "@/lib/useProtectedStreamUrl";
 import { VideoPlayer } from "./media/VideoPlayer";
 import { AudioPlayer } from "./media/AudioPlayer";
 import { ImageViewer } from "./media/ImageViewer";
@@ -113,8 +114,12 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
     if (isTextFile) {
       const controller = new AbortController();
       setIsLoadingText(true);
-      fetch(`/api/nodes/${file.id}/content?disposition=inline`, { signal: controller.signal })
-        .then((r) => r.text())
+      fetchProtectedStreamUrl(contentUrl, canDownload, undefined, controller.signal)
+        .then((finalUrl) => fetch(finalUrl, { signal: controller.signal }))
+        .then((r) => {
+          if (!r.ok) throw new Error("Failed to load text preview.");
+          return r.text();
+        })
         .then((t) => {
           setTextContent(t);
           setIsLoadingText(false);
@@ -138,7 +143,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
         videoRef.current.currentTime = parseFloat(savedPos);
       }
     }
-  }, [file?.id]);
+  }, [file?.id, contentUrl, canDownload]);
 
   // Save video playback position on pause / unmount
   const handleVideoTimeUpdate = () => {
@@ -147,9 +152,13 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
     }
   };
 
-  // Keyboard navigation & escape
+  // Keyboard navigation, Ctrl+S block when restricted, and escape
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (!canDownload && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        return;
+      }
       if (e.key === "Escape") onClose();
       if (e.key === "ArrowLeft" && onNavigate && itemsList.length > 1 && file) {
         const idx = itemsList.findIndex((i) => i.id === file.id);
@@ -162,7 +171,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [file, itemsList, onClose, onNavigate]);
+  }, [file, itemsList, onClose, onNavigate, canDownload]);
 
   if (!file) return null;
 
@@ -182,6 +191,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
         <ImageViewer
           src={contentUrl}
           filename={file.name}
+          allowDownload={canDownload}
           downloadUrl={canDownload ? downloadUrl : undefined}
         />
       );
@@ -193,6 +203,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
         <VideoPlayer
           src={contentUrl}
           filename={file.name}
+          allowDownload={canDownload}
         />
       );
     }
@@ -204,6 +215,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
           src={contentUrl}
           filename={file.name}
           sizeFormatted={file.sizeFormatted}
+          allowDownload={canDownload}
         />
       );
     }
@@ -214,6 +226,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
         <PdfViewer
           src={contentUrl}
           filename={file.name}
+          allowDownload={canDownload}
           downloadUrl={canDownload ? downloadUrl : undefined}
         />
       );
@@ -238,23 +251,33 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
                 <WrapText className="w-3.5 h-3.5" />
                 <span>Wrap: {isWrapped ? "On" : "Off"}</span>
               </button>
-              <button
-                onClick={() => {
-                  if (textContent) {
-                    navigator.clipboard.writeText(textContent);
-                    setCopied(true);
-                    setTimeout(() => setCopied(false), 2000);
-                  }
-                }}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs font-medium border border-slate-200 dark:border-white/10 bg-slate-100 hover:bg-red-500/10 hover:text-red-600 dark:bg-white/5 dark:hover:bg-red-500/10 dark:hover:text-red-400 hover:border-red-500/25 text-slate-600 dark:text-slate-400 transition-colors cursor-pointer"
-              >
-                {copied ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
-                {copied ? "Copied" : "Copy Content"}
-              </button>
+              {canDownload && (
+                <button
+                  onClick={() => {
+                    if (textContent) {
+                      navigator.clipboard.writeText(textContent);
+                      setCopied(true);
+                      setTimeout(() => setCopied(false), 2000);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs font-medium border border-slate-200 dark:border-white/10 bg-slate-100 hover:bg-red-500/10 hover:text-red-600 dark:bg-white/5 dark:hover:bg-red-500/10 dark:hover:text-red-400 hover:border-red-500/25 text-slate-600 dark:text-slate-400 transition-colors cursor-pointer"
+                >
+                  {copied ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copied ? "Copied" : "Copy Content"}
+                </button>
+              )}
             </div>
           </div>
           <pre
-            className={`flex-1 w-full p-4 rounded-xl bg-white dark:bg-slate-950 font-mono text-xs text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-white/10 leading-relaxed select-text shadow-inner ${
+            onCopy={(e) => {
+              if (!canDownload) e.preventDefault();
+            }}
+            onContextMenu={(e) => {
+              if (!canDownload) e.preventDefault();
+            }}
+            className={`flex-1 w-full p-4 rounded-xl bg-white dark:bg-slate-950 font-mono text-xs text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-white/10 leading-relaxed ${
+              canDownload ? "select-text" : "select-none"
+            } shadow-inner ${
               isWrapped
                 ? "whitespace-pre-wrap break-words [overflow-wrap:anywhere] overflow-x-hidden overflow-y-auto"
                 : "whitespace-pre overflow-x-auto overflow-y-auto"
@@ -299,7 +322,12 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 md:p-6 bg-black/85 backdrop-blur-xl animate-in fade-in duration-200">
+    <div
+      onContextMenu={(e) => {
+        if (!canDownload) e.preventDefault();
+      }}
+      className="fixed inset-0 z-50 flex items-center justify-center p-3 md:p-6 bg-black/85 backdrop-blur-xl animate-in fade-in duration-200"
+    >
       <div className="relative w-full max-w-5xl bg-white dark:bg-zinc-950 border border-slate-200 dark:border-white/[0.12] rounded-3xl shadow-2xl overflow-hidden flex flex-col max-h-[92vh]">
         {/* Modal Header */}
         <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 dark:border-white/[0.08] bg-slate-50 dark:bg-black/40">

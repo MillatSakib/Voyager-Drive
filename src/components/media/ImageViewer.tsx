@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useRef, useEffect } from "react";
+import { useProtectedStreamUrl } from "@/lib/useProtectedStreamUrl";
 import {
   ZoomIn,
   ZoomOut,
@@ -23,6 +24,8 @@ interface ImageViewerProps {
   src: string;
   filename: string;
   downloadUrl?: string;
+  allowDownload?: boolean;
+  streamTicketUrl?: string;
 }
 
 function sanitizeSvgToBlobUrl(rawText: string): string | null {
@@ -102,7 +105,18 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
   src,
   filename,
   downloadUrl,
+  allowDownload,
+  streamTicketUrl,
 }) => {
+  const canDownload = allowDownload ?? Boolean(downloadUrl);
+  const [retryKey, setRetryKey] = useState(0);
+  const { resolvedSrc, isResolving, error: ticketError } = useProtectedStreamUrl({
+    src,
+    allowDownload: canDownload,
+    streamTicketUrl,
+    retryKey,
+  });
+
   const containerRef = useRef<HTMLDivElement>(null);
   const [zoom, setZoom] = useState(1);
   const [rotation, setRotation] = useState(0);
@@ -137,6 +151,13 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
     });
     handleReset();
   }, [src]);
+
+  useEffect(() => {
+    if (ticketError) {
+      setIsLoading(false);
+      setHasError(true);
+    }
+  }, [ticketError]);
 
   useEffect(() => {
     return () => {
@@ -191,9 +212,9 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
 
   // Image load error fallback handler
   const handleImageError = async () => {
-    if (isSvg && !svgBlobUrl) {
+    if (isSvg && !svgBlobUrl && resolvedSrc) {
       try {
-        const res = await fetch(src);
+        const res = await fetch(resolvedSrc);
         if (res.ok) {
           const text = await res.text();
           const safeBlobUrl = sanitizeSvgToBlobUrl(text);
@@ -336,7 +357,7 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
       </div>
 
       {/* Loading state indicator */}
-      {isLoading && !hasError && (
+      {(isLoading || isResolving) && !hasError && (
         <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 pointer-events-none z-10">
           <Loader2 className="w-8 h-8 text-red-500 animate-spin" />
           <span className="text-xs text-zinc-400 font-medium">Loading image...</span>
@@ -344,7 +365,7 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
       )}
 
       {/* Error state */}
-      {hasError && !isLoading && (
+      {hasError && !isLoading && !isResolving && (
         <div className="flex flex-col items-center justify-center p-6 text-center max-w-sm rounded-2xl bg-black/60 border border-white/10 backdrop-blur-md z-20">
           <AlertCircle className="w-10 h-10 text-rose-500 mb-3" />
           <h4 className="text-white font-semibold text-sm mb-1">Preview not available</h4>
@@ -356,13 +377,14 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
               onClick={() => {
                 setIsLoading(true);
                 setHasError(false);
+                setRetryKey((k) => k + 1);
               }}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium bg-white/10 hover:bg-white/20 text-white transition-colors cursor-pointer"
             >
               <RefreshCw className="w-3.5 h-3.5" />
               <span>Retry</span>
             </button>
-            {downloadUrl && (
+            {canDownload && downloadUrl && (
               <a
                 href={downloadUrl}
                 download={filename}
@@ -377,7 +399,7 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
       )}
 
       {/* Image canvas wrapper */}
-      {!hasError && (
+      {!hasError && resolvedSrc && (
         <div
           style={{
             transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom}) rotate(${rotation}deg) scaleX(${
@@ -389,10 +411,13 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
         >
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img
-            key={svgBlobUrl || src}
-            src={svgBlobUrl || src}
+            key={svgBlobUrl || resolvedSrc}
+            src={svgBlobUrl || resolvedSrc}
             alt={filename}
             draggable={false}
+            onDragStart={(e) => {
+              if (!canDownload) e.preventDefault();
+            }}
             onContextMenu={(e) => e.preventDefault()}
             onLoad={() => setIsLoading(false)}
             onError={handleImageError}

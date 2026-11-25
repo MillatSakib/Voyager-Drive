@@ -25,6 +25,7 @@ export interface HealResult {
 export async function scanStorage(options: {
   bucketId?: ObjectId;
   fileId?: ObjectId;
+  ownerId?: ObjectId;
   limit?: number;
 } = {}): Promise<ScanResult> {
   const chunksCol = await collections.chunks();
@@ -33,7 +34,21 @@ export async function scanStorage(options: {
   const store = getChunkStore();
 
   const query: any = { kind: "data" };
-  if (options.fileId) query.fileId = options.fileId;
+  if (options.ownerId) {
+    const ownedNodes = await nodesCol
+      .find({
+        ownerId: options.ownerId,
+        ...(options.fileId ? { _id: options.fileId } : {}),
+      })
+      .project({ _id: 1 })
+      .toArray();
+    if (ownedNodes.length === 0) {
+      return { scanned: 0, healthy: 0, corrupt: 0, missing: 0 };
+    }
+    query.fileId = options.fileId ?? { $in: ownedNodes.map((n) => n._id) };
+  } else if (options.fileId) {
+    query.fileId = options.fileId;
+  }
   if (options.bucketId) query["copies.bucketId"] = options.bucketId;
 
   const chunks = await chunksCol
@@ -49,6 +64,7 @@ export async function scanStorage(options: {
   for (const chunk of chunks) {
     const node = await nodesCol.findOne({ _id: chunk.fileId });
     if (!node || !node.crypto) continue;
+    if (options.ownerId && !node.ownerId.equals(options.ownerId)) continue;
 
     let dek: Buffer | null = null;
     try {
@@ -193,7 +209,10 @@ export async function scanStorage(options: {
   return { scanned, healthy, corrupt, missing };
 }
 
-export async function healStorage(options: { fileId?: ObjectId } = {}): Promise<HealResult> {
+export async function healStorage(options: {
+  fileId?: ObjectId;
+  ownerId?: ObjectId;
+} = {}): Promise<HealResult> {
   const chunksCol = await collections.chunks();
   const bucketsCol = await collections.buckets();
   const nodesCol = await collections.nodes();
@@ -203,7 +222,21 @@ export async function healStorage(options: { fileId?: ObjectId } = {}): Promise<
     kind: "data",
     "copies.state": { $in: ["corrupt", "missing"] },
   };
-  if (options.fileId) query.fileId = options.fileId;
+  if (options.ownerId) {
+    const ownedNodes = await nodesCol
+      .find({
+        ownerId: options.ownerId,
+        ...(options.fileId ? { _id: options.fileId } : {}),
+      })
+      .project({ _id: 1 })
+      .toArray();
+    if (ownedNodes.length === 0) {
+      return { attempted: 0, healed: 0, failed: 0 };
+    }
+    query.fileId = options.fileId ?? { $in: ownedNodes.map((n) => n._id) };
+  } else if (options.fileId) {
+    query.fileId = options.fileId;
+  }
 
   const damagedChunks = await chunksCol.find(query).toArray();
 
@@ -212,6 +245,13 @@ export async function healStorage(options: { fileId?: ObjectId } = {}): Promise<
   let failed = 0;
 
   for (const chunk of damagedChunks) {
+    if (options.ownerId) {
+      const ownerCheck = await nodesCol.findOne(
+        { _id: chunk.fileId, ownerId: options.ownerId },
+        { projection: { _id: 1 } }
+      );
+      if (!ownerCheck) continue;
+    }
     attempted++;
     // Look for a healthy replica copy
     const healthyCopy = chunk.copies.find((c) => c.state === "ok");

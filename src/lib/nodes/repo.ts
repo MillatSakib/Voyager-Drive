@@ -277,6 +277,89 @@ export async function restoreNode(nodeId: ObjectId, ownerId: ObjectId): Promise<
   }
 }
 
+const DELETED_SHARE_TOMBSTONE_MS = 90 * 86400 * 1000;
+
+async function purgeNodesPermanently(
+  targetNodes: Array<{ _id: ObjectId; type: "file" | "folder" }>
+): Promise<number> {
+  if (targetNodes.length === 0) return 0;
+
+  const allNodeIds = targetNodes.map((n) => n._id);
+  const nodeTypeMap = new Map(targetNodes.map((n) => [n._id.toString(), n.type]));
+
+  // 1. Record minimal tombstones for active links, then permanently delete shares & share sessions
+  const sharesCol = await collections.shares();
+  const deletedSharesCol = await collections.deletedShares();
+  const shareSessionsCol = await collections.shareSessions();
+  const shares = await sharesCol
+    .find({ nodeId: { $in: allNodeIds } })
+    .project({ _id: 1, tokenHash: 1, nodeId: 1, revokedAt: 1 })
+    .toArray();
+  const shareIds = shares.map((s) => s._id);
+
+  const activeShares = shares.filter((s) => !s.revokedAt && s.tokenHash);
+  if (activeShares.length > 0) {
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + DELETED_SHARE_TOMBSTONE_MS);
+    await deletedSharesCol.insertMany(
+      activeShares.map((s) => ({
+        _id: new ObjectId(),
+        tokenHash: s.tokenHash,
+        itemType: nodeTypeMap.get(s.nodeId.toString()) || "file",
+        deletedAt: now,
+        expiresAt,
+      }))
+    );
+  }
+
+  if (shareIds.length > 0) {
+    await shareSessionsCol.deleteMany({ shareId: { $in: shareIds } });
+    await sharesCol.deleteMany({ _id: { $in: shareIds } });
+  }
+
+  // 2. Delete all stars
+  const starsCol = await collections.stars();
+  await starsCol.deleteMany({ nodeId: { $in: allNodeIds } });
+
+  // 3. Delete physical chunk objects and release bucket capacity
+  const chunksCol = await collections.chunks();
+  const bucketsCol = await collections.buckets();
+  const chunks = await chunksCol.find({ fileId: { $in: allNodeIds } }).toArray();
+
+  const store = getChunkStore();
+  for (const chunk of chunks) {
+    for (const copy of chunk.copies) {
+      try {
+        const bucket = await bucketsCol.findOne({ _id: copy.bucketId });
+        if (bucket) {
+          await store.delete(
+            {
+              _id: bucket._id.toString(),
+              cloudAccountId: bucket.cloudAccountId,
+              bucketName: bucket.bucketName,
+              endpoint: bucket.endpoint,
+              credsEnc: bucket.credsEnc,
+            },
+            copy.objectKey
+          ).catch(() => {});
+        }
+        await freeCommittedChunkStorage(copy.bucketId, chunk.cipherSize, copy.slot).catch(() => {});
+      } catch {}
+    }
+  }
+  await chunksCol.deleteMany({ fileId: { $in: allNodeIds } });
+
+  // 4. Delete pending upload sessions
+  const uploadsCol = await collections.uploads();
+  await uploadsCol.deleteMany({ nodeId: { $in: allNodeIds } });
+
+  // 5. Delete nodes from database completely
+  const nodesCol = await collections.nodes();
+  const delRes = await nodesCol.deleteMany({ _id: { $in: allNodeIds } });
+
+  return delRes.deletedCount;
+}
+
 export async function hardDeleteNode(
   nodeId: ObjectId,
   ownerId?: ObjectId
@@ -288,131 +371,37 @@ export async function hardDeleteNode(
   const node = await nodesCol.findOne(query);
   if (!node) throw new NotFoundError("Item not found");
 
-  const allNodeIds: ObjectId[] = [node._id];
+  const targetNodes: Array<{ _id: ObjectId; type: "file" | "folder" }> = [
+    { _id: node._id, type: node.type },
+  ];
   if (node.type === "folder") {
     const descQuery: any = { ancestors: nodeId };
     if (ownerId) descQuery.ownerId = ownerId;
-    const descendants = await nodesCol.find(descQuery).project({ _id: 1 }).toArray();
+    const descendants = await nodesCol.find(descQuery).project({ _id: 1, type: 1 }).toArray();
     for (const d of descendants) {
-      allNodeIds.push(d._id);
+      targetNodes.push({ _id: d._id, type: d.type });
     }
   }
 
-  // 1. Permanently delete all shares & share sessions
-  const sharesCol = await collections.shares();
-  const shareSessionsCol = await collections.shareSessions();
-  const shares = await sharesCol.find({ nodeId: { $in: allNodeIds } }).project({ _id: 1 }).toArray();
-  const shareIds = shares.map((s) => s._id);
-  if (shareIds.length > 0) {
-    await shareSessionsCol.deleteMany({ shareId: { $in: shareIds } });
-    await sharesCol.deleteMany({ _id: { $in: shareIds } });
-  }
-
-  // 2. Delete all stars
-  const starsCol = await collections.stars();
-  await starsCol.deleteMany({ nodeId: { $in: allNodeIds } });
-
-  // 3. Delete physical chunk objects and release bucket capacity
-  const chunksCol = await collections.chunks();
-  const bucketsCol = await collections.buckets();
-  const chunks = await chunksCol.find({ fileId: { $in: allNodeIds } }).toArray();
-
-  const store = getChunkStore();
-  for (const chunk of chunks) {
-    for (const copy of chunk.copies) {
-      try {
-        const bucket = await bucketsCol.findOne({ _id: copy.bucketId });
-        if (bucket) {
-          await store.delete(
-            {
-              _id: bucket._id.toString(),
-              cloudAccountId: bucket.cloudAccountId,
-              bucketName: bucket.bucketName,
-              endpoint: bucket.endpoint,
-              credsEnc: bucket.credsEnc,
-            },
-            copy.objectKey
-          ).catch(() => {});
-        }
-        await freeCommittedChunkStorage(copy.bucketId, chunk.cipherSize, copy.slot).catch(() => {});
-      } catch {}
-    }
-  }
-  await chunksCol.deleteMany({ fileId: { $in: allNodeIds } });
-
-  // 4. Delete pending upload sessions
-  const uploadsCol = await collections.uploads();
-  await uploadsCol.deleteMany({ nodeId: { $in: allNodeIds } });
-
-  // 5. Delete nodes from database completely
-  const delRes = await nodesCol.deleteMany({ _id: { $in: allNodeIds } });
-
-  return { deletedCount: delRes.deletedCount };
+  const deletedCount = await purgeNodesPermanently(targetNodes);
+  return { deletedCount };
 }
 
 export async function emptyTrash(ownerId: ObjectId): Promise<{ deletedCount: number }> {
   const nodesCol = await collections.nodes();
   const trashedNodes = await nodesCol
     .find({ ownerId, status: "trashed" })
-    .project({ _id: 1 })
+    .project({ _id: 1, type: 1 })
     .toArray();
 
   if (trashedNodes.length === 0) {
     return { deletedCount: 0 };
   }
 
-  const allNodeIds = trashedNodes.map((n) => n._id);
-
-  // 1. Permanently delete all shares & share sessions
-  const sharesCol = await collections.shares();
-  const shareSessionsCol = await collections.shareSessions();
-  const shares = await sharesCol.find({ nodeId: { $in: allNodeIds } }).project({ _id: 1 }).toArray();
-  const shareIds = shares.map((s) => s._id);
-  if (shareIds.length > 0) {
-    await shareSessionsCol.deleteMany({ shareId: { $in: shareIds } });
-    await sharesCol.deleteMany({ _id: { $in: shareIds } });
-  }
-
-  // 2. Delete all stars
-  const starsCol = await collections.stars();
-  await starsCol.deleteMany({ nodeId: { $in: allNodeIds } });
-
-  // 3. Delete physical chunk objects and release bucket capacity
-  const chunksCol = await collections.chunks();
-  const bucketsCol = await collections.buckets();
-  const chunks = await chunksCol.find({ fileId: { $in: allNodeIds } }).toArray();
-
-  const store = getChunkStore();
-  for (const chunk of chunks) {
-    for (const copy of chunk.copies) {
-      try {
-        const bucket = await bucketsCol.findOne({ _id: copy.bucketId });
-        if (bucket) {
-          await store.delete(
-            {
-              _id: bucket._id.toString(),
-              cloudAccountId: bucket.cloudAccountId,
-              bucketName: bucket.bucketName,
-              endpoint: bucket.endpoint,
-              credsEnc: bucket.credsEnc,
-            },
-            copy.objectKey
-          ).catch(() => {});
-        }
-        await freeCommittedChunkStorage(copy.bucketId, chunk.cipherSize, copy.slot).catch(() => {});
-      } catch {}
-    }
-  }
-  await chunksCol.deleteMany({ fileId: { $in: allNodeIds } });
-
-  // 4. Delete pending upload sessions
-  const uploadsCol = await collections.uploads();
-  await uploadsCol.deleteMany({ nodeId: { $in: allNodeIds } });
-
-  // 5. Delete nodes from database completely
-  const delRes = await nodesCol.deleteMany({ _id: { $in: allNodeIds } });
-
-  return { deletedCount: delRes.deletedCount };
+  const deletedCount = await purgeNodesPermanently(
+    trashedNodes.map((n) => ({ _id: n._id, type: n.type }))
+  );
+  return { deletedCount };
 }
 
 export interface SharedNodeItem {

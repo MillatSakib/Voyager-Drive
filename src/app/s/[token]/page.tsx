@@ -1,10 +1,13 @@
 "use client";
 
 import React, { useState, useEffect, useMemo, useCallback } from "react";
+import Link from "next/link";
 import { useParams } from "next/navigation";
 import {
   ShieldAlert,
   Lock,
+  Trash2,
+  Home,
   Mail,
   KeyRound,
   Download,
@@ -29,6 +32,7 @@ import {
 } from "lucide-react";
 import { downloadFile, formatBytes } from "@/lib/utils";
 import { getInitialTextWrapPreference, saveTextWrapPreference } from "@/lib/mediaPreference";
+import { fetchProtectedStreamUrl } from "@/lib/useProtectedStreamUrl";
 import { CloudFile } from "@/lib/types";
 import { AnimatedBackground } from "@/components/AnimatedBackground";
 import { FileCard } from "@/components/FileCard";
@@ -90,6 +94,7 @@ export default function ShareViewerPage() {
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [errorCode, setErrorCode] = useState<string | null>(null);
   const [shareData, setShareData] = useState<any>(null);
   const [isUnlocked, setIsUnlocked] = useState(false);
 
@@ -191,6 +196,10 @@ export default function ShareViewerPage() {
         setFolderNodes(data.nodes || []);
         setCurrentFolderId(folderId);
       } else {
+        if (data.code === "SHARED_ITEM_DELETED") {
+          setErrorCode(data.code);
+          setError(data.error || "This shared file has been deleted by the owner.");
+        }
         setFolderNodes([]);
       }
     } catch {
@@ -204,9 +213,11 @@ export default function ShareViewerPage() {
     try {
       setLoading(true);
       setError(null);
+      setErrorCode(null);
       const res = await fetch(`/api/s/${token}/open`, { method: "POST" });
       const data = await res.json();
       if (!data.ok) {
+        setErrorCode(data.code || null);
         setError(data.error || "Share link not found or expired");
         return;
       }
@@ -258,20 +269,35 @@ export default function ShareViewerPage() {
         n.name.endsWith(".css");
 
       if (isText) {
+        const controller = new AbortController();
+        const allowDl = Boolean(shareData.share?.allowDownload && !n.downloadRestricted);
+        const rawUrl = `/api/s/${token}/nodes/${n.id}/content?disposition=inline`;
         setIsLoadingText(true);
-        fetch(`/api/s/${token}/nodes/${n.id}/content?disposition=inline`)
-          .then((r) => r.text())
+        fetchProtectedStreamUrl(
+          rawUrl,
+          allowDl,
+          `/api/s/${token}/nodes/${n.id}/stream-ticket`,
+          controller.signal
+        )
+          .then((finalUrl) => fetch(finalUrl, { signal: controller.signal }))
+          .then((r) => {
+            if (!r.ok) throw new Error("Failed to load text preview.");
+            return r.text();
+          })
           .then((t) => {
             setTextContent(t);
             setIsLoadingText(false);
           })
-          .catch(() => {
-            setTextContent("Failed to load text preview.");
-            setIsLoadingText(false);
+          .catch((err) => {
+            if (err?.name !== "AbortError") {
+              setTextContent("Failed to load text preview.");
+              setIsLoadingText(false);
+            }
           });
+        return () => controller.abort();
       }
     }
-  }, [isUnlocked, shareData?.node?.id, token]);
+  }, [isUnlocked, shareData?.node?.id, shareData?.share?.allowDownload, shareData?.node?.downloadRestricted, token]);
 
   const handlePasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -452,6 +478,10 @@ export default function ShareViewerPage() {
   }
 
   if (error || !shareData) {
+    const isDeletedItem =
+      errorCode === "SHARED_ITEM_DELETED" ||
+      Boolean(error && error.toLowerCase().includes("deleted"));
+
     return (
       <div className="relative min-h-screen bg-slate-50 dark:bg-black text-slate-900 dark:text-slate-100 font-sans flex flex-col overflow-x-hidden">
         <AnimatedBackground />
@@ -460,14 +490,50 @@ export default function ShareViewerPage() {
           <ShareThemeToggle isDark={isDark} onToggle={handleToggleTheme} />
         </header>
         <div className="flex-1 flex items-center justify-center p-4">
-          <div className="max-w-md w-full p-8 rounded-3xl bg-white/90 dark:bg-zinc-950/90 backdrop-blur-md border border-slate-200 dark:border-white/10 text-center space-y-4 shadow-xl">
-            <div className="w-12 h-12 mx-auto rounded-full bg-red-500/10 text-red-500 flex items-center justify-center border border-red-500/20">
-              <Lock className="w-6 h-6" />
+          <div className="max-w-md w-full p-8 sm:p-9 rounded-3xl bg-white/95 dark:bg-zinc-950/90 backdrop-blur-xl border border-slate-200 dark:border-white/[0.12] text-center space-y-5 shadow-[0_10px_40px_rgba(0,0,0,0.06)] dark:shadow-[0_0_60px_rgba(225,29,72,0.12)] animate-in fade-in zoom-in-95 duration-300">
+            {isDeletedItem ? (
+              <>
+                <div className="flex flex-col items-center space-y-3">
+                  <div className="w-14 h-14 mx-auto rounded-2xl bg-gradient-to-tr from-rose-500/20 to-amber-500/10 text-rose-500 flex items-center justify-center border border-rose-500/30 shadow-lg shadow-rose-500/10">
+                    <Trash2 className="w-7 h-7" />
+                  </div>
+                  <span className="px-3 py-1 rounded-full text-[11px] font-mono font-bold tracking-wider uppercase bg-rose-500/10 text-rose-600 dark:text-rose-400 border border-rose-500/20">
+                    File Removed
+                  </span>
+                </div>
+                <div className="space-y-2">
+                  <h2 className="text-xl font-bold text-slate-900 dark:text-white">
+                    This shared file was deleted
+                  </h2>
+                  <p className="text-xs sm:text-sm text-slate-500 dark:text-zinc-400 leading-relaxed">
+                    {error ||
+                      "The owner has deleted this shared file or folder, so it is no longer available to view or download."}
+                  </p>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="w-14 h-14 mx-auto rounded-2xl bg-red-500/10 text-red-500 flex items-center justify-center border border-red-500/20">
+                  <Lock className="w-7 h-7" />
+                </div>
+                <div className="space-y-2">
+                  <h2 className="text-xl font-bold text-slate-900 dark:text-white">Link Unavailable</h2>
+                  <p className="text-xs sm:text-sm text-slate-500 dark:text-zinc-400 leading-relaxed">
+                    {error || "This share link is invalid, has expired, or was revoked."}
+                  </p>
+                </div>
+              </>
+            )}
+
+            <div className="pt-1">
+              <Link
+                href="/"
+                className="inline-flex items-center justify-center gap-2 w-full sm:w-auto px-5 py-2.5 rounded-xl bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white text-xs font-semibold shadow-lg shadow-red-600/30 transition-all hover:scale-[1.02] active:scale-[0.98]"
+              >
+                <Home className="w-4 h-4" />
+                <span>Go to VoyagerDrive</span>
+              </Link>
             </div>
-            <h2 className="text-lg font-semibold text-slate-900 dark:text-white">Access Denied</h2>
-            <p className="text-xs text-slate-500 dark:text-zinc-400 leading-relaxed">
-              {error || "This share link is invalid, has expired, or was revoked."}
-            </p>
           </div>
         </div>
       </div>
@@ -591,7 +657,17 @@ export default function ShareViewerPage() {
   const canDownloadRoot = Boolean(share.allowDownload && !node.downloadRestricted);
 
   return (
-    <div className="relative min-h-screen bg-slate-50 dark:bg-black text-slate-900 dark:text-slate-100 font-sans flex flex-col overflow-x-hidden">
+    <div
+      onContextMenu={(e) => {
+        if (!canDownloadRoot) e.preventDefault();
+      }}
+      onKeyDownCapture={(e) => {
+        if (!canDownloadRoot && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+          e.preventDefault();
+        }
+      }}
+      className="relative min-h-screen bg-slate-50 dark:bg-black text-slate-900 dark:text-slate-100 font-sans flex flex-col overflow-x-hidden"
+    >
       <AnimatedBackground />
 
       {/* Top Glassmorphic Bar matching VoyagerDrive Navbar */}
@@ -849,12 +925,19 @@ export default function ShareViewerPage() {
                   <ImageViewer
                     src={contentUrl}
                     filename={node.name}
+                    allowDownload={canDownloadRoot}
+                    streamTicketUrl={`/api/s/${token}/nodes/${node.id}/stream-ticket`}
                     downloadUrl={canDownloadRoot ? downloadUrl : undefined}
                   />
                 </div>
               ) : node.category === "video" ? (
                 <div className="w-full flex items-center justify-center">
-                  <VideoPlayer src={contentUrl} filename={node.name} />
+                  <VideoPlayer
+                    src={contentUrl}
+                    filename={node.name}
+                    allowDownload={canDownloadRoot}
+                    streamTicketUrl={`/api/s/${token}/nodes/${node.id}/stream-ticket`}
+                  />
                 </div>
               ) : node.category === "audio" ? (
                 <div className="w-full flex items-center justify-center py-6">
@@ -862,12 +945,16 @@ export default function ShareViewerPage() {
                     src={contentUrl}
                     filename={node.name}
                     sizeFormatted={node.sizeFormatted}
+                    allowDownload={canDownloadRoot}
+                    streamTicketUrl={`/api/s/${token}/nodes/${node.id}/stream-ticket`}
                   />
                 </div>
               ) : isPdfFile(node.name, node.mime) ? (
                 <PdfViewer
                   src={contentUrl}
                   filename={node.name}
+                  allowDownload={canDownloadRoot}
+                  streamTicketUrl={`/api/s/${token}/nodes/${node.id}/stream-ticket`}
                   downloadUrl={canDownloadRoot ? downloadUrl : undefined}
                 />
               ) : node.category === "code" || textContent !== null || isLoadingText ? (
@@ -887,23 +974,33 @@ export default function ShareViewerPage() {
                         <WrapText className="w-3.5 h-3.5" />
                         <span>Wrap: {isWrapped ? "On" : "Off"}</span>
                       </button>
-                      <button
-                        onClick={() => {
-                          if (textContent) {
-                            navigator.clipboard.writeText(textContent);
-                            setCopied(true);
-                            setTimeout(() => setCopied(false), 2000);
-                          }
-                        }}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-red-500/10 hover:text-red-600 dark:bg-white/10 dark:hover:bg-red-500/10 dark:hover:text-red-400 border border-slate-200 dark:border-white/10 hover:border-red-500/25 text-slate-800 dark:text-white transition-colors cursor-pointer font-medium text-xs"
-                      >
-                        {copied ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
-                        {copied ? "Copied" : "Copy Content"}
-                      </button>
+                      {canDownloadRoot && (
+                        <button
+                          onClick={() => {
+                            if (textContent) {
+                              navigator.clipboard.writeText(textContent);
+                              setCopied(true);
+                              setTimeout(() => setCopied(false), 2000);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-red-500/10 hover:text-red-600 dark:bg-white/10 dark:hover:bg-red-500/10 dark:hover:text-red-400 border border-slate-200 dark:border-white/10 hover:border-red-500/25 text-slate-800 dark:text-white transition-colors cursor-pointer font-medium text-xs"
+                        >
+                          {copied ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+                          {copied ? "Copied" : "Copy Content"}
+                        </button>
+                      )}
                     </div>
                   </div>
                   <pre
-                    className={`flex-1 w-full p-4 rounded-2xl bg-slate-50 dark:bg-black font-mono text-xs text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-white/10 leading-relaxed select-text shadow-inner ${
+                    onCopy={(e) => {
+                      if (!canDownloadRoot) e.preventDefault();
+                    }}
+                    onContextMenu={(e) => {
+                      if (!canDownloadRoot) e.preventDefault();
+                    }}
+                    className={`flex-1 w-full p-4 rounded-2xl bg-slate-50 dark:bg-black font-mono text-xs text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-white/10 leading-relaxed ${
+                      canDownloadRoot ? "select-text" : "select-none"
+                    } shadow-inner ${
                       isWrapped
                         ? "whitespace-pre-wrap break-words [overflow-wrap:anywhere] overflow-x-hidden overflow-y-auto"
                         : "whitespace-pre overflow-x-auto overflow-y-auto"

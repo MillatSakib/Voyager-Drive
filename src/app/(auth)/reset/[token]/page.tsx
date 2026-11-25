@@ -21,8 +21,8 @@ export default function ResetPasswordPage() {
       setError("Passwords do not match");
       return;
     }
-    if (password.length < 12) {
-      setError("Password must be at least 12 characters long");
+    if (password.length < 8) {
+      setError("Password must be at least 8 characters long");
       return;
     }
 
@@ -59,7 +59,7 @@ export default function ResetPasswordPage() {
                 <KeyRound className="w-6 h-6" />
               </div>
               <h1 className="text-xl font-bold text-slate-900 dark:text-white">Reset Your Password</h1>
-              <p className="text-xs text-slate-500 dark:text-zinc-400">Choose a new, secure password (&ge;12 chars)</p>
+              <p className="text-xs text-slate-500 dark:text-zinc-400">Choose a new, secure password (&ge;8 chars)</p>
             </div>
 
             {error && (
@@ -76,7 +76,7 @@ export default function ResetPasswordPage() {
                   required
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder="At least 12 characters"
+                  placeholder="At least 8 characters"
                   className="w-full px-3.5 py-2.5 bg-slate-50 dark:bg-black border border-slate-200 dark:border-white/10 rounded-xl text-xs text-slate-900 dark:text-white focus:outline-none focus:border-red-500 shadow-inner"
                 />
               </div>

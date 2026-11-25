@@ -15,6 +15,8 @@ describe("Phase 5: Sharing & Access Control Acceptance Tests", () => {
     await nodesCol.deleteMany({});
     const sharesCol = await collections.shares();
     await sharesCol.deleteMany({});
+    const deletedSharesCol = await collections.deletedShares();
+    await deletedSharesCol.deleteMany({});
     const otpsCol = await collections.otps();
     await otpsCol.deleteMany({});
 
@@ -226,5 +228,59 @@ describe("Phase 5: Sharing & Access Control Acceptance Tests", () => {
         node
       )
     ).toThrowError("Not found");
+  });
+
+  it("returns SHARED_ITEM_DELETED for trashed and permanently deleted shared files/folders, while revoked links stay revoked", async () => {
+    const { NextRequest } = await import("next/server");
+    const { POST: openShareRoute } = await import("../src/app/api/s/[token]/open/route");
+    const { trashNode, hardDeleteNode } = await import("../src/lib/nodes/repo");
+
+    const { plainToken: trashedToken } = await createShare({
+      nodeId: fileId,
+      ownerId,
+      kind: "public",
+      role: "viewer",
+    });
+
+    const { plainToken: revokedBeforeDeleteToken, share: revokedShare } = await createShare({
+      nodeId: folderId,
+      ownerId,
+      kind: "public",
+      role: "viewer",
+    });
+    const sharesCol = await collections.shares();
+    await sharesCol.updateOne({ _id: revokedShare._id }, { $set: { revokedAt: new Date() } });
+
+    // 1. Move shared file to trash -> open endpoint responds 404 with SHARED_ITEM_DELETED
+    await trashNode(fileId, ownerId);
+    const trashedOpenRes = await openShareRoute(
+      new NextRequest(`http://localhost:3000/api/s/${trashedToken}/open`, { method: "POST" }),
+      { params: Promise.resolve({ token: trashedToken }) }
+    );
+    expect(trashedOpenRes.status).toBe(404);
+    const trashedData = await trashedOpenRes.json();
+    expect(trashedData.code).toBe("SHARED_ITEM_DELETED");
+    expect(trashedData.error.toLowerCase()).toContain("deleted");
+
+    // 2. Permanently delete folder (cascade deletes shared child too)
+    await hardDeleteNode(folderId, ownerId);
+
+    // Tombstone keeps active share token showing SHARED_ITEM_DELETED even after shares doc removal
+    const purgedOpenRes = await openShareRoute(
+      new NextRequest(`http://localhost:3000/api/s/${trashedToken}/open`, { method: "POST" }),
+      { params: Promise.resolve({ token: trashedToken }) }
+    );
+    expect(purgedOpenRes.status).toBe(404);
+    const purgedData = await purgedOpenRes.json();
+    expect(purgedData.code).toBe("SHARED_ITEM_DELETED");
+
+    // 3. Previously revoked share still reports revoked/not found (not deleted tombstone)
+    const revokedOpenRes = await openShareRoute(
+      new NextRequest(`http://localhost:3000/api/s/${revokedBeforeDeleteToken}/open`, { method: "POST" }),
+      { params: Promise.resolve({ token: revokedBeforeDeleteToken }) }
+    );
+    expect(revokedOpenRes.status).toBe(404);
+    const revokedData = await revokedOpenRes.json();
+    expect(revokedData.code).toBe("SHARE_NOT_FOUND");
   });
 });

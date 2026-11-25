@@ -227,7 +227,7 @@ export const AddBucketModal: React.FC<AddBucketModalProps> = ({
               </label>
               <input
                 type="text"
-                placeholder="e.g. customdrive-alpha"
+                placeholder="e.g. voyagerdrive-alpha"
                 value={bucketName}
                 onChange={(e) => setBucketName(e.target.value)}
                 className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-zinc-900 border border-slate-200 dark:border-white/10 text-xs text-slate-900 dark:text-white font-mono placeholder-slate-400 dark:placeholder-zinc-500 focus:outline-none focus:border-red-500 transition-colors shadow-inner"

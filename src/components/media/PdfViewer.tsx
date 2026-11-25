@@ -19,11 +19,14 @@ import {
 } from "lucide-react";
 import { downloadFile } from "@/lib/utils";
 import { ensurePdfJsLoaded } from "@/lib/pdfjs";
+import { useProtectedStreamUrl } from "@/lib/useProtectedStreamUrl";
 
 interface PdfViewerProps {
   src: string;
   filename: string;
   downloadUrl?: string;
+  allowDownload?: boolean;
+  streamTicketUrl?: string;
 }
 
 interface PageSize {
@@ -214,7 +217,17 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   src,
   filename,
   downloadUrl,
+  allowDownload,
+  streamTicketUrl,
 }) => {
+  const canDownload = allowDownload ?? Boolean(downloadUrl);
+  const safeDownloadUrl = canDownload ? downloadUrl : undefined;
+  const { resolvedSrc, error: ticketError } = useProtectedStreamUrl({
+    src,
+    allowDownload: canDownload,
+    streamTicketUrl,
+  });
+
   const containerRef = useRef<HTMLDivElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const pageRefs = useRef<Map<number, HTMLDivElement>>(new Map());
@@ -281,11 +294,21 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     autoFittedForSrcRef.current = null;
     pageRefs.current.clear();
 
+    if (ticketError) {
+      setLoadError(ticketError);
+      setIsLoading(false);
+      return;
+    }
+
+    if (!resolvedSrc) {
+      return;
+    }
+
     ensurePdfJsLoaded()
       .then((pdfjs) => {
         if (!active) return null;
         const loadingTask = pdfjs.getDocument({
-          url: src,
+          url: resolvedSrc,
           withCredentials: true,
           isEvalSupported: false,
         });
@@ -339,7 +362,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
         loadedDoc?.destroy?.();
       } catch {}
     };
-  }, [src]);
+  }, [src, resolvedSrc, ticketError]);
 
   // Smoothly scroll to a specific page (like Google Drive page jump / Prev / Next)
   const scrollToPage = useCallback(
@@ -496,6 +519,9 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   return (
     <div
       ref={containerRef}
+      onContextMenu={(e) => {
+        if (!downloadUrl) e.preventDefault();
+      }}
       className={`relative flex flex-col bg-[#222326] select-none transition-all duration-200 overflow-hidden ${
         isFullscreen
           ? "fixed inset-0 z-[99999] w-screen h-screen"
@@ -603,19 +629,21 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
             </button>
           )}
 
-          <a
-            href={src}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="p-1.5 sm:p-2 rounded-xl text-slate-300 hover:text-white hover:bg-white/10 transition-colors cursor-pointer border border-transparent hover:border-white/10"
-            title="Open in New Tab"
-          >
-            <ExternalLink className="w-3.5 h-3.5" />
-          </a>
+          {safeDownloadUrl && (
+            <a
+              href={src}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="p-1.5 sm:p-2 rounded-xl text-slate-300 hover:text-white hover:bg-white/10 transition-colors cursor-pointer border border-transparent hover:border-white/10"
+              title="Open in New Tab"
+            >
+              <ExternalLink className="w-3.5 h-3.5" />
+            </a>
+          )}
 
-          {downloadUrl && (
+          {safeDownloadUrl && (
             <button
-              onClick={() => downloadFile(downloadUrl, filename)}
+              onClick={() => downloadFile(safeDownloadUrl, filename)}
               className="p-1.5 sm:p-2 rounded-xl text-slate-300 hover:text-white hover:bg-white/10 transition-colors cursor-pointer border border-transparent hover:border-white/10"
               title="Download PDF"
             >
@@ -653,6 +681,9 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
       <div
         ref={setScrollRef}
         tabIndex={0}
+        onContextMenu={(e) => {
+          if (!canDownload) e.preventDefault();
+        }}
         className="relative flex-1 w-full h-full bg-[#2b2d31] overflow-auto focus:outline-none"
       >
         {isLoading && (
@@ -668,38 +699,40 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
               <AlertCircle className="w-10 h-10 text-amber-500" />
               <h4 className="text-sm font-semibold text-white">Preview unavailable in canvas mode</h4>
               <p className="text-xs text-slate-400">
-                The PDF could not be rendered inline. You can open it in a new tab, download it, or use the native browser viewer.
+                {safeDownloadUrl
+                  ? "The PDF could not be rendered inline. You can open it in a new tab, download it, or use the native browser viewer."
+                  : "The PDF could not be rendered inline. Downloading and external opening are restricted for this file."}
               </p>
-              <div className="flex items-center gap-2 mt-2">
-                <button
-                  onClick={() => setUseIframeFallback(true)}
-                  className="px-3 py-1.5 rounded-xl bg-red-600 hover:bg-red-500 text-white text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
-                >
-                  <Eye className="w-3.5 h-3.5" />
-                  Try Browser Viewer
-                </button>
-                <a
-                  href={src}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 text-white text-xs font-medium flex items-center gap-1.5 transition-colors"
-                >
-                  <ExternalLink className="w-3.5 h-3.5" />
-                  Open Tab
-                </a>
-                {downloadUrl && (
+              {safeDownloadUrl && (
+                <div className="flex items-center gap-2 mt-2">
                   <button
-                    onClick={() => downloadFile(downloadUrl, filename)}
+                    onClick={() => setUseIframeFallback(true)}
+                    className="px-3 py-1.5 rounded-xl bg-red-600 hover:bg-red-500 text-white text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                    Try Browser Viewer
+                  </button>
+                  <a
+                    href={src}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 text-white text-xs font-medium flex items-center gap-1.5 transition-colors"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    Open Tab
+                  </a>
+                  <button
+                    onClick={() => downloadFile(safeDownloadUrl, filename)}
                     className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 text-white text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
                   >
                     <Download className="w-3.5 h-3.5" />
                     Download
                   </button>
-                )}
-              </div>
+                </div>
+              )}
             </div>
           </div>
-        ) : useIframeFallback ? (
+        ) : useIframeFallback && safeDownloadUrl ? (
           <iframe
             src={src}
             title={filename}

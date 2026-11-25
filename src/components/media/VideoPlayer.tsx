@@ -16,10 +16,13 @@ import {
   AlertTriangle,
 } from "lucide-react";
 import { getInitialMediaPreference, saveMediaPreference } from "@/lib/mediaPreference";
+import { useProtectedStreamUrl } from "@/lib/useProtectedStreamUrl";
 
 interface VideoPlayerProps {
   src: string;
   filename: string;
+  allowDownload?: boolean;
+  streamTicketUrl?: string;
 }
 
 function formatTime(seconds: number): string {
@@ -36,12 +39,21 @@ function formatTime(seconds: number): string {
 export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   src,
   filename,
+  allowDownload = true,
+  streamTicketUrl,
 }) => {
   const videoRef = useRef<HTMLVideoElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const hideControlsTimer = useRef<NodeJS.Timeout | null>(null);
 
   const initialPref = getInitialMediaPreference();
+  const [ticketRetry, setTicketRetry] = useState(0);
+  const { resolvedSrc: streamSrc, error: ticketError } = useProtectedStreamUrl({
+    src,
+    allowDownload,
+    streamTicketUrl,
+    retryKey: ticketRetry,
+  });
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
@@ -55,6 +67,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [isHoveringTimeline, setIsHoveringTimeline] = useState(false);
   const [hoverTime, setHoverTime] = useState(0);
   const [hoverPosPercent, setHoverPosPercent] = useState(0);
+
+  useEffect(() => {
+    setVideoError(ticketError);
+  }, [ticketError]);
 
   // Restore saved position
   useEffect(() => {
@@ -219,6 +235,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (["input", "textarea"].includes((e.target as HTMLElement)?.tagName?.toLowerCase())) return;
+      if (!allowDownload && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        return;
+      }
       if (e.code === "Space" || e.key === "k") {
         e.preventDefault();
         togglePlay();
@@ -248,23 +268,43 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       onMouseMove={resetHideTimer}
       onMouseEnter={() => setShowControls(true)}
       onContextMenu={(e) => e.preventDefault()}
+      onDragStart={(e) => {
+        if (!allowDownload) e.preventDefault();
+      }}
       className="relative w-full h-[62vh] md:h-[68vh] bg-black rounded-2xl overflow-hidden flex items-center justify-center select-none group shadow-2xl"
     >
-      <video
-        ref={videoRef}
-        src={src}
-        onTimeUpdate={handleTimeUpdate}
-        onLoadedMetadata={handleLoadedMetadata}
-        onEnded={() => setIsPlaying(false)}
-        onError={() => {
-          setVideoError("Unable to play video stream. The media format may be unsupported or the stream is currently unavailable.");
-        }}
-        onClick={togglePlay}
-        onContextMenu={(e) => e.preventDefault()}
-        controlsList="nodownload"
-        className="w-full h-full object-contain cursor-pointer"
-        playsInline
-      />
+      {streamSrc ? (
+        <video
+          key={streamSrc}
+          ref={videoRef}
+          src={streamSrc}
+          onTimeUpdate={handleTimeUpdate}
+          onLoadedMetadata={handleLoadedMetadata}
+          onEnded={() => setIsPlaying(false)}
+          onError={() => {
+            setVideoError("Unable to play video stream. The media format may be unsupported or the stream is currently unavailable.");
+          }}
+          onClick={togglePlay}
+          onContextMenu={(e) => e.preventDefault()}
+          controlsList="nodownload"
+          disablePictureInPicture={!allowDownload}
+          disableRemotePlayback={!allowDownload}
+          className="w-full h-full object-contain cursor-pointer"
+          playsInline
+        />
+      ) : !videoError ? (
+        <div className="w-8 h-8 border-2 border-red-500 border-t-transparent rounded-full animate-spin" />
+      ) : null}
+
+      {/* Protective transparent overlay preventing direct video element right-click / drag when restricted */}
+      {!allowDownload && !videoError && (
+        <div
+          className="absolute inset-0 z-10 cursor-pointer"
+          onClick={togglePlay}
+          onContextMenu={(e) => e.preventDefault()}
+          onDragStart={(e) => e.preventDefault()}
+        />
+      )}
 
       {/* Video Error Overlay */}
       {videoError && (
@@ -279,7 +319,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           <button
             onClick={() => {
               setVideoError(null);
-              if (videoRef.current) {
+              if (!allowDownload) {
+                setTicketRetry((c) => c + 1);
+              } else if (videoRef.current) {
                 videoRef.current.load();
               }
             }}
@@ -291,10 +333,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       )}
 
       {/* Center Play Button Overlay on hover/pause */}
-      {(!isPlaying || showControls) && (
+      {(!isPlaying || showControls) && !videoError && streamSrc && (
         <button
           onClick={togglePlay}
-          className={`absolute p-5 rounded-full bg-black/60 hover:bg-black/80 text-white border border-white/20 backdrop-blur-md transition-all duration-300 hover:scale-110 active:scale-95 cursor-pointer ${
+          className={`absolute z-20 p-5 rounded-full bg-black/60 hover:bg-black/80 text-white border border-white/20 backdrop-blur-md transition-all duration-300 hover:scale-110 active:scale-95 cursor-pointer ${
             isPlaying ? "opacity-0 hover:opacity-100" : "opacity-100 shadow-[0_0_40px_rgba(225,29,72,0.5)]"
           }`}
           title={isPlaying ? "Pause" : "Play"}
@@ -305,7 +347,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
       {/* Bottom Controls Bar */}
       <div
-        className={`absolute bottom-0 inset-x-0 bg-gradient-to-t from-black/95 via-black/70 to-transparent p-4 sm:p-5 transition-opacity duration-300 space-y-2.5 ${
+        className={`absolute z-20 bottom-0 inset-x-0 bg-gradient-to-t from-black/95 via-black/70 to-transparent p-4 sm:p-5 transition-opacity duration-300 space-y-2.5 ${
           showControls ? "opacity-100 pointer-events-auto" : "opacity-0 pointer-events-none"
         }`}
       >
@@ -434,13 +476,15 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               )}
             </div>
 
-            <button
-              onClick={togglePictureInPicture}
-              className="p-1.5 rounded-lg hover:bg-white/15 transition-colors cursor-pointer hidden sm:inline-flex"
-              title="Picture in Picture"
-            >
-              <PictureInPicture2 className="w-4 h-4" />
-            </button>
+            {allowDownload && (
+              <button
+                onClick={togglePictureInPicture}
+                className="p-1.5 rounded-lg hover:bg-white/15 transition-colors cursor-pointer hidden sm:inline-flex"
+                title="Picture in Picture"
+              >
+                <PictureInPicture2 className="w-4 h-4" />
+              </button>
+            )}
 
             <button
               onClick={toggleFullscreen}

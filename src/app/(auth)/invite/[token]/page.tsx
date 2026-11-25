@@ -21,8 +21,8 @@ export default function AcceptInvitePage() {
       setError("Passwords do not match");
       return;
     }
-    if (password.length < 12) {
-      setError("Password must be at least 12 characters long");
+    if (password.length < 8) {
+      setError("Password must be at least 8 characters long");
       return;
     }
 
@@ -80,7 +80,7 @@ export default function AcceptInvitePage() {
           </div>
 
           <div>
-            <label className="text-xs font-semibold text-slate-600 dark:text-zinc-400 block mb-1">Password (&ge;12 chars)</label>
+            <label className="text-xs font-semibold text-slate-600 dark:text-zinc-400 block mb-1">Password (&ge;8 chars)</label>
             <input
               type="password"
               required

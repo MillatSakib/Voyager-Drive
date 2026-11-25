@@ -17,9 +17,10 @@ import { NextRequest } from "next/server";
 describe("Phase 1: Accounts, Cryptography & Auth Tests", () => {
   it("enforces Argon2id password hashing and validation policies", async () => {
     // Policy checks
-    expect(validatePasswordPolicy("short").valid).toBe(false);
+    expect(validatePasswordPolicy("1234567").valid).toBe(false);
     expect(validatePasswordPolicy("user@example.com", "user@example.com").valid).toBe(false);
-    expect(validatePasswordPolicy("password123456").valid).toBe(false);
+    expect(validatePasswordPolicy("12345678").valid).toBe(false);
+    expect(validatePasswordPolicy("Pass8Chr").valid).toBe(true);
     expect(validatePasswordPolicy("secure_Strong_Password_2026!").valid).toBe(true);
 
     // Argon2id hashing and verification

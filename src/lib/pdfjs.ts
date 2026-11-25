@@ -114,13 +114,17 @@ export function getCachedPdfThumbnail(src: string): string | undefined {
 /**
  * Renders the first page of a PDF URL to a cached data URL for card/row thumbnails.
  */
-export function getPdfFirstPageThumbnail(src: string, targetWidth = 380): Promise<string | null> {
-  const cached = thumbCache.get(src);
+export function getPdfFirstPageThumbnail(
+  src: string,
+  targetWidth = 380,
+  cacheKey: string = src
+): Promise<string | null> {
+  const cached = thumbCache.get(cacheKey);
   if (cached) {
     return Promise.resolve(cached);
   }
 
-  const pending = inFlightThumbs.get(src);
+  const pending = inFlightThumbs.get(cacheKey);
   if (pending) {
     return pending;
   }
@@ -170,7 +174,7 @@ export function getPdfFirstPageThumbnail(src: string, targetWidth = 380): Promis
         dataUrl = canvas.toDataURL("image/jpeg", 0.85);
       }
       if (dataUrl) {
-        setThumbCache(src, dataUrl);
+        setThumbCache(cacheKey, dataUrl);
       }
       return dataUrl || null;
     } catch {
@@ -184,10 +188,10 @@ export function getPdfFirstPageThumbnail(src: string, targetWidth = 380): Promis
       } catch {}
       canvas.width = 0;
       canvas.height = 0;
-      inFlightThumbs.delete(src);
+      inFlightThumbs.delete(cacheKey);
     }
   });
 
-  inFlightThumbs.set(src, jobPromise);
+  inFlightThumbs.set(cacheKey, jobPromise);
   return jobPromise;
 }

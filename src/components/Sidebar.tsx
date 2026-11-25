@@ -14,6 +14,7 @@ import {
   Trash2,
   Cpu,
   Share2,
+  Plus,
 } from "lucide-react";
 import { StorageStats } from "@/lib/types";
 
@@ -26,6 +27,7 @@ interface SidebarProps {
   onCloseMobile: () => void;
   isDesktopOpen?: boolean;
   onToggleDesktop?: () => void;
+  onAddBucket?: () => void;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -36,6 +38,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   isMobileOpen,
   onCloseMobile,
   isDesktopOpen = true,
+  onAddBucket,
 }) => {
 
   const navItems = [
@@ -161,6 +164,24 @@ export const Sidebar: React.FC<SidebarProps> = ({
               </span>
             )}
           </div>
+
+          {onAddBucket && (
+            <button
+              type="button"
+              onClick={() => {
+                onAddBucket();
+                if (isMobileOpen) onCloseMobile();
+              }}
+              className={`w-full py-1.5 px-2.5 rounded-xl text-[11px] font-semibold inline-flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                !stats || (stats.bucketsCount ?? 0) === 0
+                  ? "bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white shadow-md shadow-red-600/25"
+                  : "bg-white dark:bg-white/5 hover:bg-red-500/10 text-slate-700 dark:text-zinc-300 hover:text-red-600 dark:hover:text-red-400 border border-black/[0.06] dark:border-white/10"
+              }`}
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>{!stats || (stats.bucketsCount ?? 0) === 0 ? "Add R2 Storage" : "Add Storage Bucket"}</span>
+            </button>
+          )}
         </div>
       </div>
     </div>

@@ -13,7 +13,6 @@ const envSchema = z
       .min(32, "MASTER_KEY_V1 must be at least 32 characters (base64 32-byte key recommended)")
       .default("dGVzdC1tYXN0ZXIta2V5LXZhbHVlLWZvci1kZXYtMzJieXRlcw=="),
     ACTIVE_KEK_VERSION: z.coerce.number().int().positive().default(1),
-    SETUP_TOKEN: z.string().min(8).default("dev-setup-token-12345"),
     SESSION_IDLE_MINUTES: z.coerce.number().int().positive().default(10),
     SESSION_ABSOLUTE_HOURS: z.coerce.number().int().positive().default(12),
     TRUSTED_PROXY_HOPS: z.coerce.number().int().nonnegative().default(1),
@@ -41,7 +40,7 @@ const envSchema = z
       .default(true),
     SMTP_USER: z.string().optional().default(""),
     SMTP_PASS: z.string().optional().default(""),
-    SMTP_FROM: z.string().default("Drive <no-reply@example.com>"),
+    SMTP_FROM: z.string().default("VoyagerDrive <no-reply@example.com>"),
   })
   .refine(
     (data) => {
@@ -74,23 +73,6 @@ const envSchema = z
     {
       message: "MASTER_KEY_V1 must not use the development default in production",
       path: ["MASTER_KEY_V1"],
-    }
-  )
-  .refine(
-    (data) => {
-      if (
-        data.NODE_ENV === "production" &&
-        process.env.NEXT_PHASE !== "phase-production-build"
-      ) {
-        if (data.SETUP_TOKEN === "dev-setup-token-12345") {
-          return false;
-        }
-      }
-      return true;
-    },
-    {
-      message: "SETUP_TOKEN must not use the development default in production",
-      path: ["SETUP_TOKEN"],
     }
   );
 

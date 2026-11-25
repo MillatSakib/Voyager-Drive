@@ -57,7 +57,19 @@ export async function processOutbox(): Promise<{ processed: number; sent: number
   let failed = 0;
   const transport = getMailTransport();
 
-  for (const item of pending) {
+  for (const candidate of pending) {
+    // Atomically claim item so concurrent immediate + timer ticks do not send duplicates
+    const item = await outboxCol.findOneAndUpdate(
+      {
+        _id: candidate._id,
+        status: { $in: ["queued", "failed"] },
+        attempts: { $lt: 5 },
+      },
+      { $set: { status: "sending" } },
+      { returnDocument: "after" }
+    );
+    if (!item) continue;
+
     try {
       let emailContent: { subject: string; text: string; html: string };
 

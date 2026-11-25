@@ -15,12 +15,15 @@ import {
   AlertTriangle,
 } from "lucide-react";
 import { getInitialMediaPreference, saveMediaPreference } from "@/lib/mediaPreference";
+import { useProtectedStreamUrl } from "@/lib/useProtectedStreamUrl";
 
 interface AudioPlayerProps {
   src: string;
   filename: string;
   sizeFormatted?: string;
   coverUrl?: string;
+  allowDownload?: boolean;
+  streamTicketUrl?: string;
 }
 
 function formatTime(seconds: number): string {
@@ -35,12 +38,19 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
   filename,
   sizeFormatted,
   coverUrl,
+  allowDownload = true,
+  streamTicketUrl,
 }) => {
   const audioRef = useRef<HTMLAudioElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const animationFrameRef = useRef<number | null>(null);
 
   const initialPref = getInitialMediaPreference();
+  const { resolvedSrc: streamSrc, error: ticketError } = useProtectedStreamUrl({
+    src,
+    allowDownload,
+    streamTicketUrl,
+  });
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
@@ -49,6 +59,10 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
   const [isLooping, setIsLooping] = useState(false);
   const [playbackRate, setPlaybackRate] = useState(1);
   const [audioError, setAudioError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setAudioError(ticketError);
+  }, [ticketError]);
 
   // Restore saved volume preference & sync across players
   useEffect(() => {
@@ -229,19 +243,22 @@ export const AudioPlayer: React.FC<AudioPlayerProps> = ({
       onContextMenu={(e) => e.preventDefault()}
       className="w-full max-w-2xl mx-auto py-10 px-6 sm:px-10 flex flex-col items-center select-none"
     >
-      <audio
-        ref={audioRef}
-        src={src}
-        onTimeUpdate={handleTimeUpdate}
-        onLoadedMetadata={handleLoadedMetadata}
-        onEnded={() => setIsPlaying(false)}
-        onError={() => {
-          setAudioError("Unable to play audio stream. Format may be unsupported or unavailable.");
-        }}
-        onContextMenu={(e) => e.preventDefault()}
-        controlsList="nodownload"
-        autoPlay
-      />
+      {streamSrc && (
+        <audio
+          key={streamSrc}
+          ref={audioRef}
+          src={streamSrc}
+          onTimeUpdate={handleTimeUpdate}
+          onLoadedMetadata={handleLoadedMetadata}
+          onEnded={() => setIsPlaying(false)}
+          onError={() => {
+            setAudioError("Unable to play audio stream. Format may be unsupported or unavailable.");
+          }}
+          onContextMenu={(e) => e.preventDefault()}
+          controlsList="nodownload"
+          autoPlay
+        />
+      )}
 
       {/* Visualizer / Cover Art Container */}
       <div className="w-full flex flex-col items-center justify-center mb-8">

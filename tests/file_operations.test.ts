@@ -296,6 +296,7 @@ describe("File Operations: Copy, Move, Rename, and Right-Click Actions", () => {
   it("enforces folder download restriction inheritance by default with intentional per-file Can Download override", async () => {
     const { PATCH: patchNodeRoute } = await import("../src/app/api/nodes/[id]/route");
     const { GET: contentRoute } = await import("../src/app/api/nodes/[id]/content/route");
+    const { POST: streamTicketRoute } = await import("../src/app/api/nodes/[id]/stream-ticket/route");
     const { GET: archiveRoute } = await import("../src/app/api/nodes/[id]/archive/route");
     const { GET: shareNodesRoute } = await import("../src/app/api/s/[token]/nodes/route");
     const { GET: shareContentRoute } = await import("../src/app/api/s/[token]/nodes/[nodeId]/content/route");
@@ -367,7 +368,7 @@ describe("File Operations: Copy, Move, Rename, and Right-Click Actions", () => {
     expect(effMap.get(nestedUpload.nodeId)?.effective).toBe(true);
     expect(effMap.get(laterUpload.nodeId)?.effective).toBe(true);
 
-    // Attachment download is blocked (403) while inline preview remains allowed (200)
+    // Attachment and un-ticketed inline requests are blocked (403); ticketed inline preview succeeds (200)
     const blockedAttachment = await contentRoute(
       new NextRequest(`http://localhost:3000/api/nodes/${nestedUpload.nodeId}/content?disposition=attachment`, {
         method: "GET",
@@ -377,11 +378,33 @@ describe("File Operations: Copy, Move, Rename, and Right-Click Actions", () => {
     );
     expect(blockedAttachment.status).toBe(403);
 
-    const allowedInline = await contentRoute(
+    const unticketedInline = await contentRoute(
       new NextRequest(`http://localhost:3000/api/nodes/${nestedUpload.nodeId}/content?disposition=inline`, {
         method: "GET",
-        headers: { cookie: `${SESSION_COOKIE_NAME}=${token}` },
+        headers: { cookie: `${SESSION_COOKIE_NAME}=${token}`, "user-agent": "test-agent" },
       }),
+      { params: Promise.resolve({ id: nestedUpload.nodeId }) }
+    );
+    expect(unticketedInline.status).toBe(403);
+
+    const inlineTicketRes = await streamTicketRoute(
+      new NextRequest(`http://localhost:3000/api/nodes/${nestedUpload.nodeId}/stream-ticket`, {
+        method: "POST",
+        headers: { cookie: `${SESSION_COOKIE_NAME}=${token}`, "user-agent": "test-agent" },
+      }),
+      { params: Promise.resolve({ id: nestedUpload.nodeId }) }
+    );
+    expect(inlineTicketRes.status).toBe(200);
+    const { ticket: inlineTicket } = await inlineTicketRes.json();
+
+    const allowedInline = await contentRoute(
+      new NextRequest(
+        `http://localhost:3000/api/nodes/${nestedUpload.nodeId}/content?disposition=inline&st=${encodeURIComponent(inlineTicket)}`,
+        {
+          method: "GET",
+          headers: { cookie: `${SESSION_COOKIE_NAME}=${token}`, "user-agent": "test-agent" },
+        }
+      ),
       { params: Promise.resolve({ id: nestedUpload.nodeId }) }
     );
     expect(allowedInline.status).toBe(200);

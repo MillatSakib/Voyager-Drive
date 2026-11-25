@@ -2,7 +2,7 @@ import { NextRequest } from "next/server";
 import { z } from "zod";
 import { collections } from "@/lib/db";
 import { hashToken } from "@/lib/crypto/kek";
-import { hashPassword, validatePasswordPolicy } from "@/lib/auth/password";
+import { hashPassword, validatePasswordPolicy, MIN_PASSWORD_LENGTH } from "@/lib/auth/password";
 import { revokeAllUserSessions, extractClientIp } from "@/lib/auth/session";
 import { enqueueEmail } from "@/lib/mail/outbox";
 import { logAudit } from "@/lib/audit";
@@ -10,7 +10,7 @@ import { okResponse, errorResponse, BadRequestError, UnauthorizedError } from "@
 
 const resetSchema = z.object({
   token: z.string().min(1),
-  password: z.string().min(12),
+  password: z.string().min(MIN_PASSWORD_LENGTH),
 });
 
 export async function POST(req: NextRequest) {

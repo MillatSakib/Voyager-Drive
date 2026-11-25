@@ -82,27 +82,47 @@ export async function getValidShareByToken(plainToken: string): Promise<{ share:
   const sharesCol = await collections.shares();
   const share = await sharesCol.findOne({ tokenHash });
 
-  if (!share || share.revokedAt) {
-    throw new NotFoundError("Share link not found or revoked");
+  if (!share) {
+    const deletedSharesCol = await collections.deletedShares();
+    const deletedRecord = await deletedSharesCol.findOne({ tokenHash });
+    if (deletedRecord) {
+      const label = deletedRecord.itemType === "folder" ? "folder" : "file";
+      throw new NotFoundError(
+        `This shared ${label} has been deleted by the owner.`,
+        "SHARED_ITEM_DELETED"
+      );
+    }
+    throw new NotFoundError("Share link not found or revoked", "SHARE_NOT_FOUND");
+  }
+
+  if (share.revokedAt) {
+    throw new NotFoundError("Share link not found or revoked", "SHARE_REVOKED");
   }
 
   const now = new Date();
   if (share.expiresAt && new Date(share.expiresAt) < now) {
-    throw new NotFoundError("Share link has expired");
+    throw new NotFoundError("Share link has expired", "SHARE_EXPIRED");
   }
 
   if (share.maxViews && share.viewCount >= share.maxViews) {
-    throw new NotFoundError("Share link view limit exceeded");
+    throw new NotFoundError("Share link view limit exceeded", "SHARE_LIMIT_EXCEEDED");
   }
 
   if (share.maxDownloads && share.downloadCount >= share.maxDownloads) {
-    throw new NotFoundError("Share link download limit exceeded");
+    throw new NotFoundError("Share link download limit exceeded", "SHARE_LIMIT_EXCEEDED");
   }
 
   const nodesCol = await collections.nodes();
-  const node = await nodesCol.findOne({ _id: share.nodeId, status: "ready" });
-  if (!node) {
-    throw new NotFoundError("Shared item not found or deleted");
+  const node = await nodesCol.findOne({ _id: share.nodeId });
+  if (!node || node.status === "trashed" || node.status === "deleting") {
+    const label = node?.type === "folder" ? "folder" : "file";
+    throw new NotFoundError(
+      `This shared ${label} has been deleted by the owner.`,
+      "SHARED_ITEM_DELETED"
+    );
+  }
+  if (node.status !== "ready") {
+    throw new NotFoundError("Shared item is not available yet", "SHARED_ITEM_UNAVAILABLE");
   }
 
   return { share, node };
@@ -197,14 +217,18 @@ export async function createShareSession(shareId: ObjectId, email?: string): Pro
   };
   await shareSessionsCol.insertOne(session);
 
-  const cookieStore = await cookies();
-  cookieStore.set(SHARE_SESSION_COOKIE, sessionToken, {
-    httpOnly: true,
-    secure: process.env.NODE_ENV === "production",
-    sameSite: "lax",
-    path: "/",
-    maxAge: 2 * 3600,
-  });
+  try {
+    const cookieStore = await cookies();
+    cookieStore.set(SHARE_SESSION_COOKIE, sessionToken, {
+      httpOnly: true,
+      secure: process.env.NODE_ENV === "production",
+      sameSite: "lax",
+      path: "/",
+      maxAge: 2 * 3600,
+    });
+  } catch {
+    // Allow callers outside Next request cookie store (e.g. direct route invocation in tests)
+  }
 
   return sessionToken;
 }

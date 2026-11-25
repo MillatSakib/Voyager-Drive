@@ -2,7 +2,7 @@ import { NextRequest } from "next/server";
 import { z } from "zod";
 import { collections } from "@/lib/db";
 import { hashToken } from "@/lib/crypto/kek";
-import { hashPassword, validatePasswordPolicy } from "@/lib/auth/password";
+import { hashPassword, validatePasswordPolicy, MIN_PASSWORD_LENGTH } from "@/lib/auth/password";
 import { createSession, setSessionCookie, extractClientIp } from "@/lib/auth/session";
 import { logAudit } from "@/lib/audit";
 import { okResponse, errorResponse, BadRequestError, UnauthorizedError } from "@/lib/http";
@@ -10,7 +10,7 @@ import { okResponse, errorResponse, BadRequestError, UnauthorizedError } from "@
 const acceptInviteSchema = z.object({
   token: z.string().min(1),
   name: z.string().min(1).max(100),
-  password: z.string().min(12),
+  password: z.string().min(MIN_PASSWORD_LENGTH),
 });
 
 export async function POST(req: NextRequest) {

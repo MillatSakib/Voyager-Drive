@@ -22,6 +22,7 @@ import {
   Trash2,
   Upload,
   FolderUp,
+  HardDrive,
 } from "lucide-react";
 import { Navbar } from "@/components/Navbar";
 import { Sidebar } from "@/components/Sidebar";
@@ -36,6 +37,7 @@ import { LoginScreen } from "@/components/LoginScreen";
 import { AnimatedBackground } from "@/components/AnimatedBackground";
 import { ShareDialog } from "@/components/ShareDialog";
 import { SectorMap } from "@/components/SectorMap";
+import { AddBucketModal } from "@/components/AddBucketModal";
 import { UserSettingsModal } from "@/components/UserSettingsModal";
 import { ContextMenu } from "@/components/ContextMenu";
 import { RenameModal } from "@/components/RenameModal";
@@ -118,6 +120,7 @@ export default function DrivePage() {
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; file: CloudFile } | null>(null);
   const [renameTarget, setRenameTarget] = useState<CloudFile | null>(null);
   const [moveCopyTarget, setMoveCopyTarget] = useState<{ file: CloudFile; mode: "move" | "copy" } | null>(null);
+  const [isAddBucketOpen, setIsAddBucketOpen] = useState(false);
 
   // Upload input refs & edit permissions
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -923,6 +926,7 @@ export default function DrivePage() {
           isMobileOpen={isMobileSidebarOpen}
           onCloseMobile={() => setIsMobileSidebarOpen(false)}
           isDesktopOpen={isSidebarOpen}
+          onAddBucket={() => setIsAddBucketOpen(true)}
         />
 
         {/* Main Content Area */}
@@ -937,6 +941,32 @@ export default function DrivePage() {
             <SectorMap onBucketAdded={loadStats} />
           ) : (
             <>
+              {stats !== null && (stats.bucketsCount ?? 0) === 0 && (
+                <div className="p-4 sm:p-5 rounded-2xl bg-gradient-to-r from-red-500/10 via-rose-500/10 to-transparent border border-red-500/25 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex items-start sm:items-center gap-3">
+                    <div className="p-2.5 rounded-xl bg-red-600/15 text-red-500 border border-red-500/20 shrink-0">
+                      <HardDrive className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <h3 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white">
+                        Connect Your Cloudflare R2 Storage
+                      </h3>
+                      <p className="text-[11px] sm:text-xs text-slate-600 dark:text-zinc-400 mt-0.5">
+                        Add your own R2 storage bucket credentials to upload, encrypt, and manage files in your personal drive.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setIsAddBucketOpen(true)}
+                    className="px-4 py-2 rounded-xl bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white text-xs font-semibold shadow-md shadow-red-600/25 inline-flex items-center justify-center gap-1.5 transition-all hover:scale-[1.02] cursor-pointer shrink-0"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Add Storage Bucket</span>
+                  </button>
+                </div>
+              )}
+
               {/* Header: Breadcrumbs & Controls */}
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4">
                 {/* Breadcrumbs with horizontal scroll on small devices */}
@@ -1375,8 +1405,19 @@ export default function DrivePage() {
             setUserProfile((prev: any) => ({ ...prev, ...updated }));
           }}
           onOpenSectorMap={() => handleSelectCategory("sector-map")}
+          onAddBucket={() => setIsAddBucketOpen(true)}
         />
       )}
+
+      {/* Add Storage Bucket Modal */}
+      <AddBucketModal
+        isOpen={isAddBucketOpen}
+        onClose={() => setIsAddBucketOpen(false)}
+        onSuccess={() => {
+          loadStats();
+          loadFiles();
+        }}
+      />
 
       {/* Right Click Context Menu */}
       {contextMenu && (

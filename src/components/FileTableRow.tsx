@@ -24,6 +24,7 @@ import { CloudFile } from "@/lib/types";
 import { formatDate, downloadFile } from "@/lib/utils";
 import { isPdfFile } from "@/lib/pdfjs";
 import { PdfThumbnail } from "./media/PdfThumbnail";
+import { useProtectedStreamUrl } from "@/lib/useProtectedStreamUrl";
 
 interface FileTableRowProps {
   file: CloudFile;
@@ -56,6 +57,12 @@ export const FileTableRow: React.FC<FileTableRowProps> = ({
   const previewSrc = file.previewUrl || (file.id ? `/api/nodes/${file.id}/content?disposition=inline` : undefined);
   const isImage = file.category === "image" || /\.(png|jpe?g|gif|webp|svg|bmp|ico|cur|tiff?|avif|apng|heic|heif)$/i.test(file.name);
   const isPdf = isPdfFile(file.name, file.contentType);
+  const isRestricted = Boolean(file.downloadRestricted || file.allowDownload === false);
+  const { resolvedSrc: resolvedImgSrc } = useProtectedStreamUrl({
+    src: previewSrc || "",
+    allowDownload: !isRestricted,
+    enabled: Boolean(previewSrc && isImage && !imgError),
+  });
 
   const getIcon = (category: string) => {
     switch (category) {
@@ -145,18 +152,20 @@ export const FileTableRow: React.FC<FileTableRowProps> = ({
               />
             </button>
           )}
-          {isImage && previewSrc && !imgError ? (
+          {isImage && resolvedImgSrc && !imgError ? (
             <div className="w-8 h-8 rounded-lg overflow-hidden shrink-0 border border-black/10 dark:border-white/10 bg-slate-100 dark:bg-black/60 flex items-center justify-center shadow-sm">
               {/* eslint-disable-next-line @next/next/no-img-element */}
               <img
-                src={previewSrc}
+                src={resolvedImgSrc}
                 alt={file.name}
+                draggable={!isRestricted}
+                onContextMenu={isRestricted ? (e) => e.preventDefault() : undefined}
                 loading="lazy"
                 className="w-full h-full object-cover"
                 onError={() => setImgError(true)}
               />
             </div>
-          ) : file.category === "video" && previewSrc && !videoError ? (
+          ) : file.category === "video" && previewSrc && !videoError && !isRestricted ? (
             <div className="relative w-8 h-8 rounded-lg overflow-hidden shrink-0 border border-black/10 dark:border-white/10 bg-black flex items-center justify-center shadow-sm">
               <video
                 src={`${previewSrc}#t=0.5`}
@@ -176,6 +185,7 @@ export const FileTableRow: React.FC<FileTableRowProps> = ({
                 src={previewSrc}
                 alt={file.name}
                 compact
+                allowDownload={!isRestricted}
                 onError={() => setPdfThumbError(true)}
               />
             </div>

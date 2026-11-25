@@ -174,7 +174,14 @@ export async function POST(req: NextRequest) {
       createdAt: new Date(),
     };
 
-    await bucketsCol.insertOne(newBucket);
+    try {
+      await bucketsCol.insertOne(newBucket);
+    } catch (err: any) {
+      if (err?.code === 11000) {
+        throw new ConflictError("A bucket with this Account ID and Bucket Name already exists in your account");
+      }
+      throw err;
+    }
 
     await logAudit({
       actor: { type: "user", id: auth.user._id.toString(), email: auth.user.email },

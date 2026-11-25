@@ -7,6 +7,7 @@ import { authorize } from "@/lib/authz";
 import { resolveShareNodeDownloadAllowed } from "@/lib/nodes/repo";
 import { parseRange } from "@/lib/stream/range";
 import { createContentStream } from "@/lib/stream/engine";
+import { enforceRestrictedInlineMediaGuard } from "@/lib/stream/protect";
 import { logAudit } from "@/lib/audit";
 import { errorResponse, UnauthorizedError, NotFoundError, ForbiddenError } from "@/lib/http";
 import { getMimeTypeFromFilename } from "@/lib/utils";
@@ -119,9 +120,29 @@ export async function GET(
       effectiveMime = "application/octet-stream";
     }
 
-    if (effectiveDisposition === "attachment" && !effectiveAllowDownload) {
+    const isDownloadRestricted = !effectiveAllowDownload;
+
+    if (effectiveDisposition === "attachment" && isDownloadRestricted) {
       throw new ForbiddenError("Download is restricted for this item");
     }
+
+    const rangeHeader = req.headers.get("range");
+    const principalKey = loggedIn
+      ? `u:${loggedIn.user._id.toString()}`
+      : session
+      ? `s:${session._id}`
+      : `p:${share._id.toString()}`;
+
+    const streamGuard = isDownloadRestricted
+      ? await enforceRestrictedInlineMediaGuard({
+          req,
+          nodeId: node._id.toString(),
+          principalKey,
+          effectiveMime,
+          fileSize: node.size,
+          rangeHeader,
+        })
+      : {};
 
     const headers = new Headers();
     headers.set("Content-Type", effectiveMime);
@@ -132,7 +153,13 @@ export async function GET(
       `${effectiveDisposition}; filename="${safeAscii}"; filename*=UTF-8''${encoded}`
     );
     headers.set("X-Content-Type-Options", "nosniff");
-    headers.set("Cache-Control", "private, no-store");
+    headers.set(
+      "Cache-Control",
+      isDownloadRestricted
+        ? "private, no-store, no-cache, must-revalidate, max-age=0"
+        : "private, no-store"
+    );
+    headers.set("Cross-Origin-Resource-Policy", "same-origin");
     headers.set("Accept-Ranges", "bytes");
     headers.set("Referrer-Policy", "no-referrer");
     headers.set("X-Robots-Tag", "noindex, nofollow");
@@ -153,11 +180,13 @@ export async function GET(
       return new NextResponse(new Uint8Array(0), { status: 200, headers });
     }
 
-    const rangeHeader = req.headers.get("range");
     const parsedRange = parseRange(rangeHeader, node.size);
 
     if (parsedRange) {
-      const { start, end } = parsedRange;
+      const start = parsedRange.start;
+      const end = streamGuard.maxSliceEnd
+        ? streamGuard.maxSliceEnd(start, parsedRange.end)
+        : parsedRange.end;
       headers.set("Content-Range", `bytes ${start}-${end}/${node.size}`);
       headers.set("Content-Length", (end - start + 1).toString());
 

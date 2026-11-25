@@ -24,6 +24,7 @@ import { CloudFile } from "@/lib/types";
 import { formatDate, downloadFile } from "@/lib/utils";
 import { isPdfFile } from "@/lib/pdfjs";
 import { PdfThumbnail } from "./media/PdfThumbnail";
+import { useProtectedStreamUrl } from "@/lib/useProtectedStreamUrl";
 
 interface FileCardProps {
   file: CloudFile;
@@ -56,6 +57,12 @@ export const FileCard: React.FC<FileCardProps> = ({
   const previewSrc = file.previewUrl || (file.id ? `/api/nodes/${file.id}/content?disposition=inline` : undefined);
   const isImage = file.category === "image" || /\.(png|jpe?g|gif|webp|svg|bmp|ico|cur|tiff?|avif|apng|heic|heif)$/i.test(file.name);
   const isPdf = isPdfFile(file.name, file.contentType);
+  const isRestricted = Boolean(file.downloadRestricted || file.allowDownload === false);
+  const { resolvedSrc: resolvedImgSrc } = useProtectedStreamUrl({
+    src: previewSrc || "",
+    allowDownload: !isRestricted,
+    enabled: Boolean(previewSrc && isImage && !imgError),
+  });
 
   const getCategoryDetails = (category: string) => {
     switch (category) {
@@ -343,16 +350,18 @@ export const FileCard: React.FC<FileCardProps> = ({
 
       {/* Middle row: Thumbnail preview or clean icon */}
       <div className="relative w-full h-32 rounded-xl bg-slate-100 dark:bg-black/40 border border-black/[0.05] dark:border-white/[0.06] flex items-center justify-center overflow-hidden mb-2.5">
-        {isImage && previewSrc && !imgError ? (
+        {isImage && resolvedImgSrc && !imgError ? (
           // eslint-disable-next-line @next/next/no-img-element
           <img
-            src={previewSrc}
+            src={resolvedImgSrc}
             alt={file.name}
+            draggable={!isRestricted}
+            onContextMenu={isRestricted ? (e) => e.preventDefault() : undefined}
             className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105"
             loading="lazy"
             onError={() => setImgError(true)}
           />
-        ) : file.category === "video" && previewSrc && !videoError ? (
+        ) : file.category === "video" && previewSrc && !videoError && !isRestricted ? (
           <div className="relative w-full h-full flex items-center justify-center overflow-hidden bg-black">
             <video
               src={`${previewSrc}#t=0.5`}
@@ -368,10 +377,20 @@ export const FileCard: React.FC<FileCardProps> = ({
               </div>
             </div>
           </div>
+        ) : file.category === "video" ? (
+          <div className="relative w-full h-full flex flex-col items-center justify-center gap-1.5 bg-gradient-to-br from-slate-900 to-black">
+            <div className="w-10 h-10 rounded-full bg-red-600/20 border border-red-500/30 flex items-center justify-center text-red-500 shadow-inner group-hover:scale-110 group-hover:bg-red-600 group-hover:text-white transition-all">
+              <Play className="w-4 h-4 fill-current ml-0.5" />
+            </div>
+            <span className="text-[10px] text-zinc-400 uppercase tracking-widest font-mono font-medium">
+              {file.name.split(".").pop()}
+            </span>
+          </div>
         ) : isPdf && previewSrc && !pdfThumbError ? (
           <PdfThumbnail
             src={previewSrc}
             alt={file.name}
+            allowDownload={!isRestricted}
             onError={() => setPdfThumbError(true)}
           />
         ) : (
