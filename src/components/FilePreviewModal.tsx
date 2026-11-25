@@ -179,13 +179,18 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
   const hasPrev = currentIdx > 0;
   const hasNext = currentIdx >= 0 && currentIdx < itemsList.length - 1;
 
+  const isImage =
+    file
+      ? file.category === "image" ||
+        file.mime?.startsWith("image/") ||
+        /\.(png|jpe?g|gif|webp|svg|bmp|ico|cur|tiff?|avif|apng|heic|heif)$/i.test(file.name)
+      : false;
+  const isPdf = file ? isPdfFile(file.name, file.mime) : false;
+  const isTextPreview = file ? file.category === "code" || textContent !== null || isLoadingText : false;
+  const isFullHeightPreview = Boolean(file && (isImage || file.category === "video" || isPdf || isTextPreview));
+
   const renderContent = () => {
     // 1. Professional Image Viewer
-    const isImage =
-      file.category === "image" ||
-      file.mime?.startsWith("image/") ||
-      /\.(png|jpe?g|gif|webp|svg|bmp|ico|cur|tiff?|avif|apng|heic|heif)$/i.test(file.name);
-
     if (isImage) {
       return (
         <ImageViewer
@@ -193,6 +198,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
           filename={file.name}
           allowDownload={canDownload}
           downloadUrl={canDownload ? downloadUrl : undefined}
+          fitParent
         />
       );
     }
@@ -204,6 +210,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
           src={contentUrl}
           filename={file.name}
           allowDownload={canDownload}
+          fitParent
         />
       );
     }
@@ -211,32 +218,35 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
     // 3. Custom Audio Player with Animated Sound Wave Visualizer
     if (file.category === "audio") {
       return (
-        <AudioPlayer
-          src={contentUrl}
-          filename={file.name}
-          sizeFormatted={file.sizeFormatted}
-          allowDownload={canDownload}
-        />
+        <div className="m-auto w-full flex items-center justify-center">
+          <AudioPlayer
+            src={contentUrl}
+            filename={file.name}
+            sizeFormatted={file.sizeFormatted}
+            allowDownload={canDownload}
+          />
+        </div>
       );
     }
 
     // 4. Dedicated PDF Viewer with Fullscreen, Zoom, Rotate, and Page Controls
-    if (isPdfFile(file.name, file.mime)) {
+    if (isPdf) {
       return (
         <PdfViewer
           src={contentUrl}
           filename={file.name}
           allowDownload={canDownload}
           downloadUrl={canDownload ? downloadUrl : undefined}
+          fitParent
         />
       );
     }
 
     // 5. Text / Code / Markdown / CSV Preview
-    if (file.category === "code" || textContent !== null || isLoadingText) {
+    if (isTextPreview) {
       return (
-        <div className="relative w-full h-[65vh] p-4 flex flex-col">
-          <div className="flex items-center justify-between pb-2 mb-2 border-b border-slate-200 dark:border-white/10 text-xs text-slate-500 dark:text-slate-400">
+        <div className="relative w-full h-full min-h-0 p-3 sm:p-4 flex flex-col">
+          <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 pb-2 mb-2 border-b border-slate-200 dark:border-white/10 text-xs text-slate-500 dark:text-slate-400">
             <span className="font-semibold text-slate-700 dark:text-zinc-300">Text Preview</span>
             <div className="flex items-center gap-2">
               <button
@@ -291,7 +301,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
 
     // Default File Info for unsupported formats
     return (
-      <div className="py-20 px-6 flex flex-col items-center justify-center text-center gap-4">
+      <div className="m-auto py-12 sm:py-20 px-6 flex flex-col items-center justify-center text-center gap-4">
         <div className="p-8 rounded-3xl bg-red-500/10 text-red-500 border border-red-500/20 shadow-2xl">
           <File className="w-16 h-16" />
         </div>
@@ -326,13 +336,18 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
       onContextMenu={(e) => {
         if (!canDownload) e.preventDefault();
       }}
-      className="fixed inset-0 z-50 flex items-center justify-center p-3 md:p-6 bg-black/85 backdrop-blur-xl animate-in fade-in duration-200"
+      className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 md:p-6"
     >
-      <div className="relative w-full max-w-5xl bg-white dark:bg-zinc-950 border border-slate-200 dark:border-white/[0.12] rounded-3xl shadow-2xl overflow-hidden flex flex-col max-h-[92vh]">
+      <div className="absolute inset-0 bg-black/85 backdrop-blur-xl" />
+      <div
+        className={`relative z-10 w-full max-w-5xl bg-white dark:bg-zinc-950 border border-slate-200 dark:border-white/[0.12] rounded-2xl sm:rounded-3xl shadow-2xl overflow-hidden flex flex-col max-h-[94dvh] sm:max-h-[92dvh] ${
+          isFullHeightPreview ? "h-[94dvh] sm:h-[92dvh]" : ""
+        }`}
+      >
         {/* Modal Header */}
-        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 dark:border-white/[0.08] bg-slate-50 dark:bg-black/40">
-          <div className="flex items-center gap-3 truncate pr-4">
-            <span className="text-xs px-2.5 py-1 rounded-lg uppercase tracking-wider font-semibold bg-red-500/10 text-red-600 dark:text-red-400 border border-red-500/20">
+        <div className="shrink-0 flex items-center justify-between px-4 sm:px-6 py-3 sm:py-4 border-b border-slate-200 dark:border-white/[0.08] bg-slate-50 dark:bg-black/40">
+          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 pr-3">
+            <span className="shrink-0 text-[11px] sm:text-xs px-2 sm:px-2.5 py-0.5 sm:py-1 rounded-lg uppercase tracking-wider font-semibold bg-red-500/10 text-red-600 dark:text-red-400 border border-red-500/20">
               {file.category}
             </span>
             <h3 className="text-sm md:text-base font-semibold text-slate-900 dark:text-white truncate" title={file.name}>
@@ -340,7 +355,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
             </h3>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             {onShare && (
               <button
                 onClick={() => onShare(file)}
@@ -378,14 +393,18 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
         </div>
 
         {/* Modal Body */}
-        <div className="relative bg-slate-100 dark:bg-black flex-1 overflow-auto flex items-center justify-center">
+        <div
+          className={`relative bg-slate-100 dark:bg-black flex-1 min-h-0 flex flex-col ${
+            isFullHeightPreview ? "overflow-hidden" : "overflow-auto"
+          }`}
+        >
           {renderContent()}
 
           {/* Next / Previous arrows */}
           {hasPrev && onNavigate && (
             <button
               onClick={() => onNavigate(itemsList[currentIdx - 1])}
-              className="absolute left-4 top-1/2 -translate-y-1/2 p-2.5 rounded-full bg-white/80 dark:bg-black/60 hover:bg-white dark:hover:bg-black/90 text-slate-800 dark:text-white border border-slate-200 dark:border-white/10 backdrop-blur-md shadow-xl transition-all hover:scale-110 cursor-pointer"
+              className="absolute z-20 left-3 sm:left-4 top-1/2 -translate-y-1/2 p-2 sm:p-2.5 rounded-full bg-white/80 dark:bg-black/60 hover:bg-white dark:hover:bg-black/90 text-slate-800 dark:text-white border border-slate-200 dark:border-white/10 backdrop-blur-md shadow-xl transition-all hover:scale-110 cursor-pointer"
               title="Previous item"
             >
               <ChevronLeft className="w-5 h-5" />
@@ -394,7 +413,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
           {hasNext && onNavigate && (
             <button
               onClick={() => onNavigate(itemsList[currentIdx + 1])}
-              className="absolute right-4 top-1/2 -translate-y-1/2 p-2.5 rounded-full bg-white/80 dark:bg-black/60 hover:bg-white dark:hover:bg-black/90 text-slate-800 dark:text-white border border-slate-200 dark:border-white/10 backdrop-blur-md shadow-xl transition-all hover:scale-110 cursor-pointer"
+              className="absolute z-20 right-3 sm:right-4 top-1/2 -translate-y-1/2 p-2 sm:p-2.5 rounded-full bg-white/80 dark:bg-black/60 hover:bg-white dark:hover:bg-black/90 text-slate-800 dark:text-white border border-slate-200 dark:border-white/10 backdrop-blur-md shadow-xl transition-all hover:scale-110 cursor-pointer"
               title="Next item"
             >
               <ChevronRight className="w-5 h-5" />
@@ -403,7 +422,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
         </div>
 
         {/* Modal Footer */}
-        <div className="px-6 py-3.5 bg-slate-50 dark:bg-zinc-950 border-t border-slate-200 dark:border-white/[0.08] flex flex-wrap items-center justify-between text-xs text-slate-600 dark:text-zinc-400 gap-4">
+        <div className="shrink-0 px-4 sm:px-6 py-2.5 sm:py-3.5 bg-slate-50 dark:bg-zinc-950 border-t border-slate-200 dark:border-white/[0.08] flex flex-wrap items-center justify-between text-xs text-slate-600 dark:text-zinc-400 gap-2 sm:gap-4">
           <div className="flex items-center gap-5">
             <span className="flex items-center gap-1.5 font-medium">
               <HardDrive className="w-3.5 h-3.5 text-red-500" />

@@ -17,6 +17,10 @@ import {
   AlertCircle,
   ExternalLink,
   Plus,
+  Eye,
+  EyeOff,
+  Lock,
+  CheckCircle2,
 } from "lucide-react";
 import { StorageStats } from "@/lib/types";
 
@@ -49,6 +53,16 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({
   const [isSavingName, setIsSavingName] = useState(false);
   const [nameSuccess, setNameSuccess] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Change password state
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmNewPassword, setConfirmNewPassword] = useState("");
+  const [showCurrentPassword, setShowCurrentPassword] = useState(false);
+  const [showNewPassword, setShowNewPassword] = useState(false);
+  const [isSavingPassword, setIsSavingPassword] = useState(false);
+  const [passwordSuccess, setPasswordSuccess] = useState<string | null>(null);
+  const [passwordError, setPasswordError] = useState<string | null>(null);
 
   // 2FA state
   const [totpEnabled, setTotpEnabled] = useState(Boolean(user?.totpEnabled));
@@ -96,6 +110,51 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({
       setError("Failed to connect to server");
     } finally {
       setIsSavingName(false);
+    }
+  };
+
+  const handleChangePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPasswordError(null);
+    setPasswordSuccess(null);
+
+    if (!currentPassword) {
+      setPasswordError("Please enter your current password");
+      return;
+    }
+    if (newPassword.length < 8) {
+      setPasswordError("New password must be at least 8 characters long");
+      return;
+    }
+    if (newPassword !== confirmNewPassword) {
+      setPasswordError("New passwords do not match");
+      return;
+    }
+
+    setIsSavingPassword(true);
+    try {
+      const res = await fetch("/api/auth/password/change", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          currentPassword,
+          newPassword,
+        }),
+      });
+      const data = await res.json();
+      if (res.ok && data.ok) {
+        setCurrentPassword("");
+        setNewPassword("");
+        setConfirmNewPassword("");
+        setPasswordSuccess(data.message || "Password updated successfully");
+        setTimeout(() => setPasswordSuccess(null), 5000);
+      } else {
+        setPasswordError(data.error || "Failed to update password");
+      }
+    } catch {
+      setPasswordError("Failed to connect to server");
+    } finally {
+      setIsSavingPassword(false);
     }
   };
 
@@ -262,6 +321,128 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({
                   </span>
                 </p>
               </div>
+            </div>
+          </form>
+        </div>
+
+        {/* 1.5 Change Password */}
+        <div className="space-y-4 pt-2 border-t border-slate-100 dark:border-white/10">
+          <div>
+            <h3 className="text-xs font-bold text-slate-700 dark:text-zinc-300 uppercase tracking-wider flex items-center gap-1.5">
+              <Lock className="w-3.5 h-3.5 text-red-500" />
+              <span>Update Password</span>
+            </h3>
+            <p className="text-[11px] text-slate-500 dark:text-zinc-400 mt-0.5">
+              Change your account password. Other active sessions will be signed out.
+            </p>
+          </div>
+
+          {passwordError && (
+            <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/20 text-red-600 dark:text-red-400 text-xs flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>{passwordError}</span>
+            </div>
+          )}
+
+          {passwordSuccess && (
+            <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-600 dark:text-emerald-400 text-xs flex items-center gap-2 font-medium">
+              <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-500" />
+              <span>{passwordSuccess}</span>
+            </div>
+          )}
+
+          <form onSubmit={handleChangePassword} className="space-y-3">
+            <div>
+              <label className="text-xs font-semibold text-slate-600 dark:text-zinc-400 block mb-1">
+                Current Password
+              </label>
+              <div className="relative flex items-center">
+                <input
+                  type={showCurrentPassword ? "text" : "password"}
+                  required
+                  value={currentPassword}
+                  onChange={(e) => {
+                    setCurrentPassword(e.target.value);
+                    setPasswordError(null);
+                  }}
+                  placeholder="Enter current password"
+                  className="w-full px-3.5 pr-10 py-2 rounded-xl bg-slate-50 dark:bg-black border border-slate-200 dark:border-white/10 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-red-500 shadow-inner"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowCurrentPassword((prev) => !prev)}
+                  className="absolute right-3 text-slate-400 hover:text-slate-700 dark:text-zinc-500 dark:hover:text-zinc-300 cursor-pointer"
+                  aria-label={showCurrentPassword ? "Hide current password" : "Show current password"}
+                >
+                  {showCurrentPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="text-xs font-semibold text-slate-600 dark:text-zinc-400 block mb-1">
+                  New Password (&ge;8 chars)
+                </label>
+                <div className="relative flex items-center">
+                  <input
+                    type={showNewPassword ? "text" : "password"}
+                    required
+                    value={newPassword}
+                    onChange={(e) => {
+                      setNewPassword(e.target.value);
+                      setPasswordError(null);
+                    }}
+                    placeholder="Minimum 8 characters"
+                    className="w-full px-3.5 pr-10 py-2 rounded-xl bg-slate-50 dark:bg-black border border-slate-200 dark:border-white/10 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-red-500 shadow-inner"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowNewPassword((prev) => !prev)}
+                    className="absolute right-3 text-slate-400 hover:text-slate-700 dark:text-zinc-500 dark:hover:text-zinc-300 cursor-pointer"
+                    aria-label={showNewPassword ? "Hide new password" : "Show new password"}
+                  >
+                    {showNewPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label className="text-xs font-semibold text-slate-600 dark:text-zinc-400 block mb-1">
+                  Confirm New Password
+                </label>
+                <input
+                  type={showNewPassword ? "text" : "password"}
+                  required
+                  value={confirmNewPassword}
+                  onChange={(e) => {
+                    setConfirmNewPassword(e.target.value);
+                    setPasswordError(null);
+                  }}
+                  placeholder="Re-enter new password"
+                  className="w-full px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-black border border-slate-200 dark:border-white/10 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-red-500 shadow-inner"
+                />
+              </div>
+            </div>
+
+            <div className="flex justify-end">
+              <button
+                type="submit"
+                disabled={isSavingPassword || !currentPassword || !newPassword || !confirmNewPassword}
+                className="px-4 py-2 bg-red-600 hover:bg-red-500 text-white rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 shadow-sm shadow-red-600/30 transition-all disabled:opacity-50 cursor-pointer"
+              >
+                {isSavingPassword ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>Updating...</span>
+                  </>
+                ) : (
+                  <>
+                    <KeyRound className="w-3.5 h-3.5" />
+                    <span>Update Password</span>
+                  </>
+                )}
+              </button>
             </div>
           </form>
         </div>

@@ -27,6 +27,7 @@ interface PdfViewerProps {
   downloadUrl?: string;
   allowDownload?: boolean;
   streamTicketUrl?: string;
+  fitParent?: boolean;
 }
 
 interface PageSize {
@@ -219,6 +220,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   downloadUrl,
   allowDownload,
   streamTicketUrl,
+  fitParent = false,
 }) => {
   const canDownload = allowDownload ?? Boolean(downloadUrl);
   const safeDownloadUrl = canDownload ? downloadUrl : undefined;
@@ -233,6 +235,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   const pageRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const programmaticScrollUntilRef = useRef<number>(0);
   const autoFittedForSrcRef = useRef<string | null>(null);
+  const hasManualZoomRef = useRef<boolean>(false);
 
   const [scrollRootEl, setScrollRootEl] = useState<HTMLDivElement | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -263,7 +266,8 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   // Sync fullscreen state
   useEffect(() => {
     const handleFullscreenChange = () => {
-      setIsFullscreen(Boolean(document.fullscreenElement));
+      const fsEl = document.fullscreenElement || (document as any).webkitFullscreenElement;
+      setIsFullscreen(Boolean(fsEl));
     };
 
     document.addEventListener("fullscreenchange", handleFullscreenChange);
@@ -292,6 +296,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     setRotation(0);
     setUseIframeFallback(false);
     autoFittedForSrcRef.current = null;
+    hasManualZoomRef.current = false;
     pageRefs.current.clear();
 
     if (ticketError) {
@@ -332,10 +337,11 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
           // Fit width nicely if container is narrower than standard page width (e.g. mobile/tablet)
           const scrollEl = scrollContainerRef.current;
           if (scrollEl && autoFittedForSrcRef.current !== src) {
-            const availWidth = scrollEl.clientWidth - 48;
+            const horizPad = scrollEl.clientWidth < 640 ? 24 : 48;
+            const availWidth = scrollEl.clientWidth - horizPad;
             const naturalWidth = size.width * PDF_CSS_SCALE;
-            if (availWidth > 160 && naturalWidth > availWidth) {
-              const fitPct = Math.max(50, Math.min(100, Math.floor((availWidth / naturalWidth) * 100)));
+            if (availWidth > 120 && naturalWidth > availWidth) {
+              const fitPct = Math.max(25, Math.min(100, Math.floor((availWidth / naturalWidth) * 100)));
               setZoom(fitPct);
             } else {
               setZoom(100);
@@ -452,17 +458,51 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     }
   }, [isFullscreen]);
 
-  const handleZoomIn = () => setZoom((prev) => Math.min(prev + 25, 300));
-  const handleZoomOut = () => setZoom((prev) => Math.max(prev - 25, 50));
+  // Keep PDF width fitted across screen resizes, orientation changes, and fullscreen transitions unless user manually zoomed
+  useEffect(() => {
+    const scrollEl = scrollRootEl;
+    if (!scrollEl || !pdfDoc || useIframeFallback || typeof ResizeObserver === "undefined") return;
+
+    const updateResponsiveFit = () => {
+      if (hasManualZoomRef.current) return;
+      const isSideways = rotation === 90 || rotation === 270;
+      const pageW = isSideways ? defaultPageSize.height : defaultPageSize.width;
+      const horizPad = scrollEl.clientWidth < 640 ? 24 : 48;
+      const availWidth = scrollEl.clientWidth - horizPad;
+      const naturalWidth = pageW * PDF_CSS_SCALE;
+      if (availWidth > 120 && naturalWidth > 0) {
+        const nextZoom =
+          naturalWidth > availWidth
+            ? Math.max(25, Math.min(100, Math.floor((availWidth / naturalWidth) * 100)))
+            : 100;
+        setZoom((prev) => (prev !== nextZoom ? nextZoom : prev));
+      }
+    };
+
+    const observer = new ResizeObserver(updateResponsiveFit);
+    observer.observe(scrollEl);
+    return () => observer.disconnect();
+  }, [scrollRootEl, pdfDoc, useIframeFallback, defaultPageSize, rotation]);
+
+  const handleZoomIn = () => {
+    hasManualZoomRef.current = true;
+    setZoom((prev) => Math.min(prev + 25, 300));
+  };
+  const handleZoomOut = () => {
+    hasManualZoomRef.current = true;
+    setZoom((prev) => Math.max(prev - 25, 25));
+  };
   const handleFitWidth = () => {
+    hasManualZoomRef.current = false;
     const scrollEl = scrollContainerRef.current;
     if (!scrollEl) return;
     const isSideways = rotation === 90 || rotation === 270;
     const pageW = isSideways ? defaultPageSize.height : defaultPageSize.width;
-    const availWidth = scrollEl.clientWidth - 48;
+    const horizPad = scrollEl.clientWidth < 640 ? 24 : 48;
+    const availWidth = scrollEl.clientWidth - horizPad;
     const naturalWidth = pageW * PDF_CSS_SCALE;
     if (availWidth > 120 && naturalWidth > 0) {
-      const fitPct = Math.max(50, Math.min(250, Math.floor((availWidth / naturalWidth) * 100)));
+      const fitPct = Math.max(25, Math.min(250, Math.floor((availWidth / naturalWidth) * 100)));
       setZoom(fitPct);
     }
   };
@@ -524,29 +564,31 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
       }}
       className={`relative flex flex-col bg-[#222326] select-none transition-all duration-200 overflow-hidden ${
         isFullscreen
-          ? "fixed inset-0 z-[99999] w-screen h-screen"
-          : "w-full h-[72vh] md:h-[78vh] rounded-2xl border border-black/10 dark:border-white/10 shadow-2xl"
+          ? "fixed inset-0 z-[99999] w-full h-[100dvh] rounded-none border-0"
+          : fitParent
+          ? "w-full h-full flex-1 min-h-0 rounded-none border-0"
+          : "w-full h-[70dvh] md:h-[76dvh] min-h-[320px] rounded-2xl border border-black/10 dark:border-white/10 shadow-2xl"
       }`}
     >
       {/* Google Drive-style PDF Controls Header Bar */}
-      <div className="shrink-0 h-12 bg-[#191a1d] border-b border-black/30 dark:border-white/10 px-3 sm:px-4 flex items-center justify-between gap-2 text-slate-200 z-10 shadow-sm">
+      <div className="shrink-0 min-h-12 bg-[#191a1d] border-b border-black/30 dark:border-white/10 px-2.5 sm:px-4 py-1.5 sm:py-0 flex flex-wrap sm:flex-nowrap items-center justify-between gap-1.5 sm:gap-2 text-slate-200 z-10 shadow-sm">
         {/* Left: File Title & Page Navigation */}
-        <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+        <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
           <div className="p-1.5 rounded-lg bg-red-500/15 text-red-400 border border-red-500/25 shrink-0">
             <FileText className="w-4 h-4" />
           </div>
           <span
-            className="text-xs sm:text-sm font-medium text-slate-200 truncate max-w-[100px] sm:max-w-xs md:max-w-sm"
+            className="text-xs sm:text-sm font-medium text-slate-200 truncate min-w-0 max-w-[120px] sm:max-w-[200px] md:max-w-sm"
             title={filename}
           >
             {filename}
           </span>
 
-          <div className="h-4 w-px bg-white/10 hidden sm:block" />
+          <div className="h-4 w-px bg-white/10 hidden md:block shrink-0" />
 
           {/* Interactive Page Counter / Scroller */}
           {!useIframeFallback && (
-            <div className="flex items-center gap-1 bg-black/40 rounded-xl p-0.5 border border-white/5">
+            <div className="shrink-0 flex items-center gap-0.5 sm:gap-1 bg-black/40 rounded-xl p-0.5 border border-white/5">
               <button
                 onClick={handlePrevPage}
                 disabled={currentPage <= 1}
@@ -587,31 +629,31 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
         </div>
 
         {/* Right: Zoom, Fit Width, Rotate, Download, Fullscreen */}
-        <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+        <div className="flex items-center gap-1 sm:gap-1.5 flex-wrap sm:flex-nowrap justify-end shrink-0 ml-auto">
           {!useIframeFallback && (
-            <div className="hidden xs:flex items-center bg-black/40 rounded-xl p-0.5 border border-white/5">
+            <div className="flex items-center bg-black/40 rounded-xl p-0.5 border border-white/5">
               <button
                 onClick={handleZoomOut}
-                disabled={zoom <= 50}
-                className="p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/10 disabled:opacity-30 disabled:hover:bg-transparent transition-colors cursor-pointer"
+                disabled={zoom <= 25}
+                className="p-1 sm:p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/10 disabled:opacity-30 disabled:hover:bg-transparent transition-colors cursor-pointer"
                 title="Zoom Out (-)"
               >
                 <ZoomOut className="w-3.5 h-3.5" />
               </button>
-              <span className="text-[11px] font-mono font-medium px-2 text-slate-300 min-w-[44px] text-center">
+              <span className="text-[11px] font-mono font-medium px-1.5 sm:px-2 text-slate-300 min-w-[38px] sm:min-w-[44px] text-center">
                 {zoom}%
               </span>
               <button
                 onClick={handleZoomIn}
                 disabled={zoom >= 300}
-                className="p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/10 disabled:opacity-30 disabled:hover:bg-transparent transition-colors cursor-pointer"
+                className="p-1 sm:p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/10 disabled:opacity-30 disabled:hover:bg-transparent transition-colors cursor-pointer"
                 title="Zoom In (+)"
               >
                 <ZoomIn className="w-3.5 h-3.5" />
               </button>
               <button
                 onClick={handleFitWidth}
-                className="p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/10 transition-colors cursor-pointer hidden sm:inline-flex"
+                className="p-1 sm:p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/10 transition-colors cursor-pointer inline-flex"
                 title="Fit to Width"
               >
                 <Scan className="w-3.5 h-3.5" />
@@ -684,7 +726,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
         onContextMenu={(e) => {
           if (!canDownload) e.preventDefault();
         }}
-        className="relative flex-1 w-full h-full bg-[#2b2d31] overflow-auto focus:outline-none"
+        className="relative flex-1 min-h-0 w-full bg-[#2b2d31] overflow-auto focus:outline-none"
       >
         {isLoading && (
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-[#26282b] text-slate-400 z-10 pointer-events-none">
@@ -740,7 +782,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
             allow="fullscreen"
           />
         ) : pdfDoc ? (
-          <div className="min-w-full w-fit flex flex-col items-center gap-4 sm:gap-5 py-5 sm:py-6 px-4 sm:px-8">
+          <div className="min-w-full w-fit flex flex-col items-center gap-4 sm:gap-5 py-4 sm:py-6 px-3 sm:px-8">
             {pageNumbers.map((pageNum) => (
               <PdfPageCanvas
                 key={pageNum}

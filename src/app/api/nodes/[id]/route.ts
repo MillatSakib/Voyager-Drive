@@ -197,11 +197,15 @@ export async function PATCH(
         id: updatedNode._id.toString(),
         name: updatedNode.name,
         parentId: updatedNode.parentId ? updatedNode.parentId.toString() : null,
+        ancestors: updatedNode.ancestors.map((a) => a.toString()),
         downloadRestricted: await isNodeDownloadRestrictedEffective(updatedNode),
         ownDownloadRestricted:
           typeof updatedNode.downloadRestricted === "boolean"
             ? updatedNode.downloadRestricted
             : null,
+        updatedAt: updatedNode.updatedAt,
+        updatedAtFormatted: formatDate(updatedNode.updatedAt),
+        ...(isStarred !== undefined ? { isStarred } : {}),
       },
     });
   } catch (err) {

@@ -39,12 +39,27 @@ import { ShareDialog } from "@/components/ShareDialog";
 import { SectorMap } from "@/components/SectorMap";
 import { AddBucketModal } from "@/components/AddBucketModal";
 import { UserSettingsModal } from "@/components/UserSettingsModal";
-import { ContextMenu } from "@/components/ContextMenu";
+import { ContextMenu, WorkspaceContextMenu } from "@/components/ContextMenu";
 import { RenameModal } from "@/components/RenameModal";
 import { MoveCopyModal } from "@/components/MoveCopyModal";
 import { CloudFile, StorageStats, UploadProgressItem } from "@/lib/types";
 import { formatBytes, downloadFile } from "@/lib/utils";
 import { syncMediaPreferenceFromProfile } from "@/lib/mediaPreference";
+import {
+  CachedDriveNode,
+  DriveSnapshot,
+  normalizeApiNode,
+  queryDriveSnapshot,
+  resolveFolderBreadcrumbsFromCache,
+  upsertNodesInSnapshot,
+  renameNodeInSnapshot,
+  toggleStarInSnapshot,
+  setDownloadRestrictedInSnapshot,
+  moveNodeInSnapshot,
+  trashNodesInSnapshot,
+  deleteNodesInSnapshot,
+  emptyTrashInSnapshot,
+} from "@/lib/driveCache";
 
 interface BreadcrumbItem {
   id: string | null;
@@ -89,8 +104,16 @@ export default function DrivePage() {
   const isAdmin = userProfile?.role === "owner" || userProfile?.role === "admin";
   const [sessionRemainingSeconds, setSessionRemainingSeconds] = useState<number | null>(null);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const sessionExpiresAtRef = useRef<number | null>(null);
+  const lastSessionRefreshAtRef = useRef<number>(0);
+  const lastUserActivityAtRef = useRef<number>(0);
+  const isRefreshingSessionRef = useRef<boolean>(false);
+  const hasActiveUploadRef = useRef<boolean>(false);
 
-  // Drive state
+  // Drive state (backed by in-memory JSON snapshot)
+  const [driveSnapshot, setDriveSnapshot] = useState<DriveSnapshot | null>(null);
+  const driveSnapshotRef = useRef<DriveSnapshot | null>(null);
+  const isSnapshotLoadingRef = useRef<boolean>(false);
   const [files, setFiles] = useState<CloudFile[]>([]);
   const [globalCategoryCounts, setGlobalCategoryCounts] = useState<Record<string, number>>({});
   const [currentFolderId, setCurrentFolderId] = useState<string | null>(null);
@@ -106,6 +129,16 @@ export default function DrivePage() {
   // Storage Stats
   const [stats, setStats] = useState<StorageStats | null>(null);
 
+  const updateDriveSnapshot = useCallback(
+    (updater: DriveSnapshot | null | ((prev: DriveSnapshot | null) => DriveSnapshot | null)) => {
+      const next =
+        typeof updater === "function" ? updater(driveSnapshotRef.current) : updater;
+      driveSnapshotRef.current = next;
+      setDriveSnapshot(next);
+    },
+    []
+  );
+
   // Modals & Drawers
   const [previewFile, setPreviewFile] = useState<CloudFile | null>(null);
   const [shareNode, setShareNode] = useState<{ id: string; name: string } | null>(null);
@@ -118,6 +151,7 @@ export default function DrivePage() {
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; file: CloudFile } | null>(null);
+  const [workspaceContextMenu, setWorkspaceContextMenu] = useState<{ x: number; y: number } | null>(null);
   const [renameTarget, setRenameTarget] = useState<CloudFile | null>(null);
   const [moveCopyTarget, setMoveCopyTarget] = useState<{ file: CloudFile; mode: "move" | "copy" } | null>(null);
   const [isAddBucketOpen, setIsAddBucketOpen] = useState(false);
@@ -131,48 +165,170 @@ export default function DrivePage() {
   const [uploadQueue, setUploadQueue] = useState<UploadProgressItem[]>([]);
   const [isDragging, setIsDragging] = useState(false);
 
+  useEffect(() => {
+    hasActiveUploadRef.current = uploadQueue.some((u) => u.status === "uploading");
+  }, [uploadQueue]);
+
+  const applySessionRemaining = useCallback((seconds: number | null | undefined) => {
+    if (seconds === null || seconds === undefined) {
+      sessionExpiresAtRef.current = null;
+      setSessionRemainingSeconds(null);
+      return;
+    }
+    const clamped = Math.max(0, Math.round(seconds));
+    sessionExpiresAtRef.current = Date.now() + clamped * 1000;
+    setSessionRemainingSeconds(clamped);
+  }, []);
+
   // Check auth on boot
   const checkAuth = useCallback(async () => {
     try {
-      const res = await fetch("/api/auth/me");
+      const res = await fetch("/api/auth/me", { cache: "no-store" });
       const data = await res.json();
       if (res.ok && data.ok) {
+        const now = Date.now();
+        lastSessionRefreshAtRef.current = now;
+        lastUserActivityAtRef.current = now;
         setIsAuthenticated(true);
         setUserProfile(data.user);
         if (data.user.preferences) {
           syncMediaPreferenceFromProfile(data.user.preferences);
         }
-        setSessionRemainingSeconds(data.remainingSessionSeconds);
+        applySessionRemaining(data.remainingSessionSeconds);
       } else {
+        sessionExpiresAtRef.current = null;
+        setSessionRemainingSeconds(null);
         setIsAuthenticated(false);
       }
     } catch {
+      sessionExpiresAtRef.current = null;
+      setSessionRemainingSeconds(null);
       setIsAuthenticated(false);
     }
-  }, []);
+  }, [applySessionRemaining]);
+
+  // Slide backend session & reset frontend countdown on navigation or user activity
+  const refreshSession = useCallback(
+    async (opts?: { force?: boolean; minIntervalMs?: number }) => {
+      if (isRefreshingSessionRef.current) return;
+      const now = Date.now();
+      const minInterval = opts?.minIntervalMs ?? 5000;
+      if (!opts?.force && now - lastSessionRefreshAtRef.current < minInterval) {
+        return;
+      }
+
+      isRefreshingSessionRef.current = true;
+      try {
+        const res = await fetch("/api/auth/me", { cache: "no-store" });
+        if (res.status === 401) {
+          sessionExpiresAtRef.current = null;
+          setSessionRemainingSeconds(0);
+          setIsAuthenticated(false);
+          return;
+        }
+        if (res.ok) {
+          const data = await res.json();
+          if (data.ok) {
+            lastSessionRefreshAtRef.current = Date.now();
+            applySessionRemaining(data.remainingSessionSeconds);
+          }
+        }
+      } catch {
+        // Ignore transient network errors during background session refresh
+      } finally {
+        isRefreshingSessionRef.current = false;
+      }
+    },
+    [applySessionRemaining]
+  );
 
   useEffect(() => {
     checkAuth();
   }, [checkAuth]);
 
-  // Session timer countdown
+  // Wall-clock accurate session timer countdown + keep-alive during active uploads
   useEffect(() => {
     if (!isAuthenticated) return;
     const interval = setInterval(() => {
-      setSessionRemainingSeconds((prev) => {
-        if (prev === null) return null;
-        if (prev <= 1) {
-          setIsAuthenticated(false);
-          return 0;
+      const expiresAtMs = sessionExpiresAtRef.current;
+      if (expiresAtMs === null) return;
+
+      const now = Date.now();
+      const remaining = Math.max(0, Math.ceil((expiresAtMs - now) / 1000));
+      setSessionRemainingSeconds(remaining);
+
+      if (hasActiveUploadRef.current && now - lastSessionRefreshAtRef.current >= 60_000) {
+        refreshSession({ force: true });
+        return;
+      }
+
+      if (remaining <= 0) {
+        const recentlyActive = now - lastUserActivityAtRef.current < 30_000;
+        if (recentlyActive || hasActiveUploadRef.current) {
+          refreshSession({ force: true });
+          return;
         }
-        return prev - 1;
-      });
+        sessionExpiresAtRef.current = null;
+        setIsAuthenticated(false);
+      }
     }, 1000);
     return () => clearInterval(interval);
-  }, [isAuthenticated]);
+  }, [isAuthenticated, refreshSession]);
 
-  // Load cluster stats
-  const loadStats = useCallback(async () => {
+  // Reset token expiry & countdown whenever user interacts (click, type, scroll, move, tab focus)
+  useEffect(() => {
+    if (!isAuthenticated) return;
+
+    const handleActiveInteraction = () => {
+      const now = Date.now();
+      lastUserActivityAtRef.current = now;
+      if (now - lastSessionRefreshAtRef.current >= 15_000) {
+        refreshSession({ minIntervalMs: 15_000 });
+      }
+    };
+
+    const handlePassiveActivity = () => {
+      const now = Date.now();
+      lastUserActivityAtRef.current = now;
+      if (now - lastSessionRefreshAtRef.current >= 30_000) {
+        refreshSession({ minIntervalMs: 30_000 });
+      }
+    };
+
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === "visible") {
+        lastUserActivityAtRef.current = Date.now();
+        refreshSession({ force: true });
+      }
+    };
+
+    window.addEventListener("pointerdown", handleActiveInteraction, { passive: true });
+    window.addEventListener("keydown", handleActiveInteraction, { passive: true });
+    window.addEventListener("touchstart", handleActiveInteraction, { passive: true });
+    window.addEventListener("mousemove", handlePassiveActivity, { passive: true });
+    window.addEventListener("wheel", handlePassiveActivity, { passive: true });
+    window.addEventListener("scroll", handlePassiveActivity, { passive: true, capture: true });
+    window.addEventListener("focus", handleVisibilityOrFocus);
+    document.addEventListener("visibilitychange", handleVisibilityOrFocus);
+
+    return () => {
+      window.removeEventListener("pointerdown", handleActiveInteraction);
+      window.removeEventListener("keydown", handleActiveInteraction);
+      window.removeEventListener("touchstart", handleActiveInteraction);
+      window.removeEventListener("mousemove", handlePassiveActivity);
+      window.removeEventListener("wheel", handlePassiveActivity);
+      window.removeEventListener("scroll", handlePassiveActivity, { capture: true });
+      window.removeEventListener("focus", handleVisibilityOrFocus);
+      document.removeEventListener("visibilitychange", handleVisibilityOrFocus);
+    };
+  }, [isAuthenticated, refreshSession]);
+
+  // Load cluster stats (used for initial snapshot or when bucket configuration changes)
+  const loadStats = useCallback(async (force = false) => {
+    if (!force && driveSnapshotRef.current?.stats) {
+      setStats(driveSnapshotRef.current.stats);
+      return driveSnapshotRef.current.stats;
+    }
     try {
       const res = await fetch("/api/admin/buckets");
       const data = await res.json();
@@ -180,107 +336,218 @@ export default function DrivePage() {
         const total = data.buckets.reduce((acc: number, b: any) => acc + b.capacityBytes, 0);
         const used = data.buckets.reduce((acc: number, b: any) => acc + b.usedBytes + b.reservedBytes, 0);
         const pct = total > 0 ? Math.round((used / total) * 100) : 0;
-        setStats({
+        const computedStats: StorageStats = {
           usedBytes: used,
           totalBytes: total,
           usedFormatted: formatBytes(used),
           totalFormatted: formatBytes(total),
           percentUsed: pct,
-          totalFiles: files.length,
+          totalFiles: driveSnapshotRef.current?.nodes.filter((n) => n.status === "ready" && n.type === "file").length || 0,
           isR2Configured: data.buckets.length > 0,
           bucketName:
             data.buckets.length > 0
               ? `${data.buckets.length} Active Bucket${data.buckets.length > 1 ? "s" : ""}`
               : "0 Active Buckets",
           bucketsCount: data.buckets.length,
-        });
+        };
+        setStats(computedStats);
+        updateDriveSnapshot((prev) => (prev ? { ...prev, stats: computedStats } : prev));
+        return computedStats;
       }
     } catch {}
-  }, [files.length]);
+    return null;
+  }, [updateDriveSnapshot]);
 
-  // Load files
-  const loadFiles = useCallback(async () => {
-    if (!isAuthenticated) return;
-    setIsLoading(true);
-    setError(null);
-
-    try {
-      const params = new URLSearchParams();
-      if (currentFolderId) params.set("parentId", currentFolderId);
-      if (currentCategory === "starred") params.set("view", "starred");
-      else if (currentCategory === "trash") params.set("view", "trash");
-      else if (currentCategory === "recent") params.set("view", "recent");
-      else if (currentCategory === "shared") params.set("view", "shared");
-      else if (currentCategory !== "all") params.set("category", currentCategory);
-      if (searchQuery) params.set("q", searchQuery);
-
-      const res = await fetch(`/api/nodes?${params.toString()}`);
-      const data = await res.json();
-      if (data.ok) {
-        if (data.counts) {
-          setGlobalCategoryCounts(data.counts);
-        }
-        const mapped: CloudFile[] = data.nodes.map((n: any) => {
-          const isOwner = !n.isSharedWithMe;
-          const isRestricted = Boolean(n.downloadRestricted);
-          const canDownload =
-            !isRestricted && (isOwner || n.allowDownload !== false) && n.type !== "folder";
-          const previewUrl =
-            n.type !== "folder"
-              ? `/api/nodes/${n.id}/content?disposition=inline`
-              : undefined;
-          return {
-            id: n.id,
-            key: n.id,
-            name: n.name,
-            size: n.size,
-            sizeFormatted: n.sizeFormatted,
-            lastModified: n.updatedAt,
-            downloadUrl: canDownload ? `/api/nodes/${n.id}/content?disposition=attachment` : undefined,
-            previewUrl,
-            contentType: n.mime,
-            category: n.category,
-            isFolder: n.type === "folder",
-            isStarred: n.isStarred,
-            status: n.status,
-            health: n.health,
-            protection: n.protection,
-            parentId: n.parentId,
-            sharedAt: n.sharedAt,
-            sharedAtFormatted: n.sharedAtFormatted,
-            sharedBy: n.sharedBy,
-            sharedRole: n.sharedRole,
-            allowDownload: n.allowDownload,
-            downloadRestricted: isRestricted,
-            ownDownloadRestricted:
-              typeof n.ownDownloadRestricted === "boolean" ? n.ownDownloadRestricted : null,
-            downloadRestrictedInherited: Boolean(n.downloadRestrictedInherited),
-            isSharedWithMe: Boolean(n.isSharedWithMe),
-          };
-        });
-        setFiles(mapped);
-      } else {
-        setError(data.error || "Failed to load files");
+  // Fetch complete drive JSON snapshot once per session (subsequent navigations read from memory)
+  const loadDriveSnapshot = useCallback(
+    async (force = false) => {
+      if (!isAuthenticated || !userProfile?.id) return;
+      if (!force && driveSnapshotRef.current?.userId === userProfile.id) {
+        return;
       }
-    } catch {
-      setError("Failed to fetch files from server.");
-    } finally {
-      setIsLoading(false);
-    }
-  }, [isAuthenticated, currentFolderId, currentCategory, searchQuery]);
+      if (isSnapshotLoadingRef.current && !force) return;
+
+      isSnapshotLoadingRef.current = true;
+      setIsLoading(true);
+      setError(null);
+
+      try {
+        const [snapshotRes, bucketsRes] = await Promise.all([
+          fetch("/api/nodes?snapshot=1", { cache: "no-store" }),
+          fetch("/api/admin/buckets", { cache: "no-store" }),
+        ]);
+
+        if (snapshotRes.status === 401) {
+          sessionExpiresAtRef.current = null;
+          setSessionRemainingSeconds(0);
+          updateDriveSnapshot(null);
+          setIsAuthenticated(false);
+          return;
+        }
+
+        const snapshotData = await snapshotRes.json();
+        if (!snapshotRes.ok || !snapshotData.ok) {
+          setError(snapshotData.error || "Failed to load files");
+          return;
+        }
+
+        const ownedNodes: CachedDriveNode[] = Array.isArray(snapshotData.nodes)
+          ? snapshotData.nodes.map(normalizeApiNode)
+          : [];
+        const sharedNodes: CachedDriveNode[] = Array.isArray(snapshotData.sharedNodes)
+          ? snapshotData.sharedNodes.map(normalizeApiNode)
+          : [];
+
+        let computedStats: StorageStats | null = driveSnapshotRef.current?.stats || null;
+        try {
+          const bucketsData = await bucketsRes.json();
+          if (bucketsData.ok && bucketsData.buckets) {
+            const total = bucketsData.buckets.reduce((acc: number, b: any) => acc + b.capacityBytes, 0);
+            const used = bucketsData.buckets.reduce((acc: number, b: any) => acc + b.usedBytes + b.reservedBytes, 0);
+            const pct = total > 0 ? Math.round((used / total) * 100) : 0;
+            computedStats = {
+              usedBytes: used,
+              totalBytes: total,
+              usedFormatted: formatBytes(used),
+              totalFormatted: formatBytes(total),
+              percentUsed: pct,
+              totalFiles: ownedNodes.filter((n) => n.status === "ready" && n.type === "file").length,
+              isR2Configured: bucketsData.buckets.length > 0,
+              bucketName:
+                bucketsData.buckets.length > 0
+                  ? `${bucketsData.buckets.length} Active Bucket${bucketsData.buckets.length > 1 ? "s" : ""}`
+                  : "0 Active Buckets",
+              bucketsCount: bucketsData.buckets.length,
+            };
+          }
+        } catch {}
+
+        const newSnapshot: DriveSnapshot = {
+          userId: userProfile.id,
+          loadedAt: Date.now(),
+          nodes: ownedNodes,
+          sharedNodes,
+          sharedSubfolders: {},
+          stats: computedStats,
+        };
+
+        updateDriveSnapshot(newSnapshot);
+      } catch {
+        setError("Failed to fetch files from server.");
+      } finally {
+        isSnapshotLoadingRef.current = false;
+        setIsLoading(false);
+      }
+    },
+    [isAuthenticated, userProfile?.id, updateDriveSnapshot]
+  );
 
   useEffect(() => {
-    if (isAuthenticated) {
-      loadFiles();
-      loadStats();
+    if (isAuthenticated && userProfile?.id) {
+      loadDriveSnapshot(false);
     }
-  }, [isAuthenticated, loadFiles, loadStats]);
+  }, [isAuthenticated, userProfile?.id, loadDriveSnapshot]);
+
+  // Serve every navigation, category switch, folder jump, and search directly from in-memory JSON
+  useEffect(() => {
+    if (!isAuthenticated || !driveSnapshot) return;
+
+    const { files: nextFiles, counts, cacheMissSharedFolder } = queryDriveSnapshot(driveSnapshot, {
+      category: currentCategory,
+      folderId: currentFolderId,
+      searchQuery,
+    });
+
+    setGlobalCategoryCounts(counts);
+    if (driveSnapshot.stats) {
+      setStats({ ...driveSnapshot.stats, totalFiles: counts.all || 0 });
+    }
+
+    if (currentCategory === "all" && currentFolderId) {
+      const resolved = resolveFolderBreadcrumbsFromCache(driveSnapshot, currentFolderId);
+      if (resolved) {
+        setBreadcrumbs(resolved.breadcrumbs);
+        setCurrentFolderCanEdit(resolved.canEdit);
+      }
+    }
+
+    if (!cacheMissSharedFolder || !currentFolderId) {
+      setFiles(nextFiles);
+      setError(null);
+      return;
+    }
+
+    // Fallback only when opening an uncached subfolder inside a folder shared with the user
+    const targetFolderId = currentFolderId;
+    let cancelled = false;
+    setIsLoading(true);
+    Promise.all([
+      fetch(`/api/nodes/${targetFolderId}`),
+      fetch(`/api/nodes?parentId=${targetFolderId}`),
+    ])
+      .then(async ([infoRes, listRes]) => {
+        if (infoRes.status === 401 || listRes.status === 401) {
+          sessionExpiresAtRef.current = null;
+          setSessionRemainingSeconds(0);
+          updateDriveSnapshot(null);
+          setIsAuthenticated(false);
+          return;
+        }
+        const [infoData, listData] = await Promise.all([infoRes.json(), listRes.json()]);
+        if (cancelled) return;
+
+        if (listData.ok && Array.isArray(listData.nodes)) {
+          const cachedChildren = listData.nodes.map(normalizeApiNode);
+          const crumbs =
+            infoData.ok && infoData.node?.breadcrumbs?.length > 0
+              ? infoData.node.breadcrumbs
+              : [{ id: null, name: "Home" }, { id: targetFolderId, name: infoData.node?.name || "Folder" }];
+          const canEdit = Boolean(infoData.node?.canEdit !== false);
+
+          updateDriveSnapshot((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  sharedSubfolders: {
+                    ...prev.sharedSubfolders,
+                    [targetFolderId]: {
+                      nodes: cachedChildren,
+                      breadcrumbs: crumbs,
+                      canEdit,
+                    },
+                  },
+                }
+              : prev
+          );
+          setBreadcrumbs(crumbs);
+          setCurrentFolderCanEdit(canEdit);
+        } else {
+          setError(listData.error || "Failed to load shared folder");
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setError("Failed to fetch folder contents.");
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [driveSnapshot, isAuthenticated, currentCategory, currentFolderId, searchQuery, updateDriveSnapshot]);
 
   // Handle logout
   const handleLogout = async () => {
     try {
       await fetch("/api/auth/logout", { method: "POST" });
     } catch {}
+    sessionExpiresAtRef.current = null;
+    setSessionRemainingSeconds(null);
+    updateDriveSnapshot(null);
+    setFiles([]);
+    setStats(null);
+    setGlobalCategoryCounts({});
     setIsAuthenticated(false);
   };
 
@@ -376,9 +643,13 @@ export default function DrivePage() {
         )
       );
 
-      if (!skipRefetch) {
-        loadFiles();
-        loadStats();
+      if (completeData.node) {
+        const uploadedNode = normalizeApiNode(completeData.node);
+        updateDriveSnapshot((prev) =>
+          prev ? upsertNodesInSnapshot(prev, [uploadedNode]) : prev
+        );
+      } else if (!skipRefetch) {
+        loadDriveSnapshot(true);
       }
     } catch (err: any) {
       setUploadQueue((prev) =>
@@ -400,8 +671,6 @@ export default function DrivePage() {
       for (const f of fileList) {
         await uploadFile(f, currentFolderId, true);
       }
-      loadFiles();
-      loadStats();
     }
   };
 
@@ -437,6 +706,10 @@ export default function DrivePage() {
               if (res.ok && data.ok && data.folder) {
                 effectiveParentId = data.folder.id;
                 folderMap.set(currentPath, data.folder.id);
+                const folderNode = normalizeApiNode(data.folder);
+                updateDriveSnapshot((prev) =>
+                  prev ? upsertNodesInSnapshot(prev, [folderNode]) : prev
+                );
               }
             } catch (err) {
               console.error("Folder creation failed during folder upload", err);
@@ -445,13 +718,9 @@ export default function DrivePage() {
         }
       }
 
-      // Upload with skipRefetch=true so each individual file does not trigger a refetch
+      // Upload with skipRefetch=true; each completed upload updates the local JSON snapshot directly
       await uploadFile(file, effectiveParentId, true);
     }
-
-    // Refetch once after ALL files in the folder have finished uploading
-    loadFiles();
-    loadStats();
   };
 
   // Hash-based routing synchronization (Google Drive style #folders/<id> & #category/<cat>)
@@ -466,7 +735,20 @@ export default function DrivePage() {
       setCurrentCategory("all");
       setCurrentFolderId(targetFolderId);
 
-      // Check if folder is already present in existing breadcrumbs
+      // Resolve breadcrumbs directly from in-memory JSON snapshot first (no MongoDB request)
+      if (driveSnapshotRef.current) {
+        const resolved = resolveFolderBreadcrumbsFromCache(
+          driveSnapshotRef.current,
+          targetFolderId
+        );
+        if (resolved) {
+          setBreadcrumbs(resolved.breadcrumbs);
+          setCurrentFolderCanEdit(resolved.canEdit);
+          return;
+        }
+      }
+
+      // Fallback breadcrumb trim while waiting for snapshot or shared subfolder
       setBreadcrumbs((prev) => {
         const existingIdx = prev.findIndex((b) => b.id === targetFolderId);
         if (existingIdx !== -1) {
@@ -474,23 +756,6 @@ export default function DrivePage() {
         }
         return prev;
       });
-
-      // Fetch folder info to ensure accurate breadcrumb trail on direct reload/jump
-      try {
-        const res = await fetch(`/api/nodes/${targetFolderId}`);
-        const data = await res.json();
-        if (data.ok && data.node) {
-          setCurrentFolderCanEdit(Boolean(data.node.canEdit !== false));
-          if (data.node.breadcrumbs && data.node.breadcrumbs.length > 0) {
-            setBreadcrumbs(data.node.breadcrumbs);
-          } else {
-            setBreadcrumbs((prev) => {
-              if (prev.some((b) => b.id === targetFolderId)) return prev;
-              return [...prev, { id: data.node.id, name: data.node.name }];
-            });
-          }
-        }
-      } catch {}
       return;
     }
 
@@ -537,7 +802,9 @@ export default function DrivePage() {
     applyRouteFromHash();
 
     const handleHash = () => {
+      lastUserActivityAtRef.current = Date.now();
       applyRouteFromHash();
+      refreshSession({ minIntervalMs: 1500 });
     };
 
     window.addEventListener("hashchange", handleHash);
@@ -547,34 +814,49 @@ export default function DrivePage() {
       window.removeEventListener("hashchange", handleHash);
       window.removeEventListener("popstate", handleHash);
     };
-  }, [isAuthenticated, applyRouteFromHash]);
+  }, [isAuthenticated, applyRouteFromHash, refreshSession]);
 
   // Folder navigation (updates hash so browser back/forward history is preserved)
-  const handleOpenFolder = useCallback((folderId: string) => {
-    if (typeof window !== "undefined") {
-      window.location.hash = `folders/${folderId}`;
-    }
-  }, []);
-
-  const handleBreadcrumbClick = useCallback((targetId: string | null) => {
-    if (typeof window !== "undefined") {
-      if (targetId) {
-        window.location.hash = `folders/${targetId}`;
-      } else {
-        window.location.hash = "my-drive";
+  const handleOpenFolder = useCallback(
+    (folderId: string) => {
+      lastUserActivityAtRef.current = Date.now();
+      refreshSession({ minIntervalMs: 1500 });
+      if (typeof window !== "undefined") {
+        window.location.hash = `folders/${folderId}`;
       }
-    }
-  }, []);
+    },
+    [refreshSession]
+  );
 
-  const handleSelectCategory = useCallback((cat: string) => {
-    if (typeof window !== "undefined") {
-      if (cat === "all") {
-        window.location.hash = "my-drive";
-      } else {
-        window.location.hash = `category/${cat}`;
+  const handleBreadcrumbClick = useCallback(
+    (targetId: string | null) => {
+      lastUserActivityAtRef.current = Date.now();
+      refreshSession({ minIntervalMs: 1500 });
+      if (typeof window !== "undefined") {
+        if (targetId) {
+          window.location.hash = `folders/${targetId}`;
+        } else {
+          window.location.hash = "my-drive";
+        }
       }
-    }
-  }, []);
+    },
+    [refreshSession]
+  );
+
+  const handleSelectCategory = useCallback(
+    (cat: string) => {
+      lastUserActivityAtRef.current = Date.now();
+      refreshSession({ minIntervalMs: 1500 });
+      if (typeof window !== "undefined") {
+        if (cat === "all") {
+          window.location.hash = "my-drive";
+        } else {
+          window.location.hash = `category/${cat}`;
+        }
+      }
+    },
+    [refreshSession]
+  );
 
   // Create folder
   const handleCreateFolder = async (folderName: string) => {
@@ -588,10 +870,14 @@ export default function DrivePage() {
       const data = await res.json();
       if (data.ok) {
         setIsCreateFolderOpen(false);
+        if (data.folder) {
+          const folderNode = normalizeApiNode(data.folder);
+          updateDriveSnapshot((prev) =>
+            prev ? upsertNodesInSnapshot(prev, [folderNode]) : prev
+          );
+        }
         if (currentCategory !== "all") {
           handleSelectCategory("all");
-        } else {
-          loadFiles();
         }
       }
     } catch {}
@@ -600,16 +886,22 @@ export default function DrivePage() {
   // Delete / Trash
   const handleDeleteConfirm = async () => {
     if (!deleteTargetKey) return;
+    const targetId = deleteTargetKey;
+    const isPermanent = currentCategory === "trash";
     try {
-      if (currentCategory === "trash") {
-        await fetch(`/api/nodes/${deleteTargetKey}`, { method: "DELETE" });
-      } else {
-        await fetch(`/api/nodes/${deleteTargetKey}/trash`, { method: "POST" });
+      const res = isPermanent
+        ? await fetch(`/api/nodes/${targetId}`, { method: "DELETE" })
+        : await fetch(`/api/nodes/${targetId}/trash`, { method: "POST" });
+      if (res.ok) {
+        setIsDeleteModalOpen(false);
+        setDeleteTargetKey(null);
+        updateDriveSnapshot((prev) => {
+          if (!prev) return prev;
+          return isPermanent
+            ? deleteNodesInSnapshot(prev, [targetId])
+            : trashNodesInSnapshot(prev, [targetId]);
+        });
       }
-      setIsDeleteModalOpen(false);
-      setDeleteTargetKey(null);
-      loadFiles();
-      loadStats();
     } catch {}
   };
 
@@ -620,8 +912,7 @@ export default function DrivePage() {
       const data = await res.json();
       if (res.ok && data.ok) {
         setIsEmptyTrashModalOpen(false);
-        loadFiles();
-        loadStats();
+        updateDriveSnapshot((prev) => (prev ? emptyTrashInSnapshot(prev) : prev));
       } else {
         alert(data.error || "Failed to empty trash");
       }
@@ -634,29 +925,39 @@ export default function DrivePage() {
   const handleToggleStar = async (fileKey: string) => {
     const file = files.find((f) => f.id === fileKey);
     if (!file) return;
+    const nextStarred = !file.isStarred;
     try {
-      await fetch(`/api/nodes/${fileKey}`, {
+      const res = await fetch(`/api/nodes/${fileKey}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ isStarred: !file.isStarred }),
+        body: JSON.stringify({ isStarred: nextStarred }),
       });
-      setFiles((prev) =>
-        prev.map((f) => (f.id === fileKey ? { ...f, isStarred: !f.isStarred } : f))
-      );
+      if (res.ok) {
+        updateDriveSnapshot((prev) =>
+          prev ? toggleStarInSnapshot(prev, fileKey, nextStarred) : prev
+        );
+      }
     } catch {}
   };
 
   const handleToggleDownloadRestricted = async (file: CloudFile) => {
     if (!file.id) return;
+    const nextOwn = !file.downloadRestricted;
     try {
       const res = await fetch(`/api/nodes/${file.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ downloadRestricted: !file.downloadRestricted }),
+        body: JSON.stringify({ downloadRestricted: nextOwn }),
       });
       const data = await res.json();
       if (res.ok && data.ok) {
-        loadFiles();
+        const ownVal =
+          data.node && typeof data.node.ownDownloadRestricted === "boolean"
+            ? data.node.ownDownloadRestricted
+            : nextOwn;
+        updateDriveSnapshot((prev) =>
+          prev ? setDownloadRestrictedInSnapshot(prev, file.id!, ownVal) : prev
+        );
       } else {
         alert(data.error || "Failed to update download restriction");
       }
@@ -669,8 +970,21 @@ export default function DrivePage() {
   const handleContextMenu = useCallback((e: React.MouseEvent, file: CloudFile) => {
     e.preventDefault();
     e.stopPropagation();
+    setWorkspaceContextMenu(null);
     setContextMenu({ x: e.clientX, y: e.clientY, file });
   }, []);
+
+  const handleWorkspaceContextMenu = useCallback(
+    (e: React.MouseEvent<HTMLElement>) => {
+      if (currentCategory === "sector-map") return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
+      e.preventDefault();
+      setContextMenu(null);
+      setWorkspaceContextMenu({ x: e.clientX, y: e.clientY });
+    },
+    [currentCategory]
+  );
 
   const handleDuplicate = async (file: CloudFile) => {
     try {
@@ -681,8 +995,17 @@ export default function DrivePage() {
       });
       const data = await res.json();
       if (res.ok && data.ok) {
-        loadFiles();
-        loadStats();
+        const rawCopied = Array.isArray(data.copiedNodes)
+          ? data.copiedNodes
+          : data.node
+          ? [data.node]
+          : [];
+        if (rawCopied.length > 0) {
+          const normalized = rawCopied.map(normalizeApiNode);
+          updateDriveSnapshot((prev) =>
+            prev ? upsertNodesInSnapshot(prev, normalized) : prev
+          );
+        }
       } else {
         alert(data.error || "Failed to make a copy");
       }
@@ -811,8 +1134,12 @@ export default function DrivePage() {
       if (data.ok) {
         setSelectedIds(new Set());
         setIsBatchDeleteModalOpen(false);
-        loadFiles();
-        loadStats();
+        updateDriveSnapshot((prev) => {
+          if (!prev) return prev;
+          return action === "delete"
+            ? deleteNodesInSnapshot(prev, ids)
+            : trashNodesInSnapshot(prev, ids);
+        });
       } else {
         alert(data.error || "Batch action failed");
       }
@@ -935,10 +1262,11 @@ export default function DrivePage() {
             e.preventDefault();
             setIsDragging(true);
           }}
+          onContextMenu={handleWorkspaceContextMenu}
           className="flex-1 min-w-0 overflow-y-auto p-3 sm:p-5 md:p-6 lg:p-8 space-y-4 sm:space-y-6"
         >
           {currentCategory === "sector-map" ? (
-            <SectorMap onBucketAdded={loadStats} />
+            <SectorMap onBucketAdded={() => loadStats(true)} />
           ) : (
             <>
               {stats !== null && (stats.bucketsCount ?? 0) === 0 && (
@@ -1111,6 +1439,14 @@ export default function DrivePage() {
                   )}
 
                   <div className="flex items-center bg-slate-200/80 dark:bg-zinc-900 p-0.5 rounded-xl border border-slate-200 dark:border-white/10">
+                    <button
+                      onClick={() => loadDriveSnapshot(true)}
+                      disabled={isLoading}
+                      className="p-1.5 rounded-lg cursor-pointer transition-colors text-slate-500 dark:text-zinc-500 hover:text-slate-900 dark:hover:text-white disabled:opacity-40"
+                      title="Sync from server"
+                    >
+                      <RefreshCw className={`w-4 h-4 ${isLoading ? "animate-spin" : ""}`} />
+                    </button>
                     <button
                       onClick={() => setViewMode("grid")}
                       className={`p-1.5 rounded-lg cursor-pointer transition-colors ${
@@ -1351,7 +1687,7 @@ export default function DrivePage() {
           nodeName={shareNode.name}
           isOpen={Boolean(shareNode)}
           onClose={() => setShareNode(null)}
-          onPolicyUpdated={loadFiles}
+          onPolicyUpdated={() => loadDriveSnapshot(true)}
         />
       )}
 
@@ -1414,8 +1750,7 @@ export default function DrivePage() {
         isOpen={isAddBucketOpen}
         onClose={() => setIsAddBucketOpen(false)}
         onSuccess={() => {
-          loadStats();
-          loadFiles();
+          loadStats(true);
         }}
       />
 
@@ -1449,14 +1784,48 @@ export default function DrivePage() {
         />
       )}
 
+      {/* Empty Space Workspace Context Menu */}
+      {workspaceContextMenu && (
+        <WorkspaceContextMenu
+          x={workspaceContextMenu.x}
+          y={workspaceContextMenu.y}
+          locationLabel={breadcrumbs[breadcrumbs.length - 1]?.name || "Home"}
+          canUploadOrEdit={canUploadOrEdit}
+          isTrashView={currentCategory === "trash"}
+          hasItems={filteredFiles.length > 0}
+          isAllSelected={isAllSelected}
+          viewMode={viewMode}
+          onClose={() => setWorkspaceContextMenu(null)}
+          onNewFolder={() => setIsCreateFolderOpen(true)}
+          onUploadFiles={() => fileInputRef.current?.click()}
+          onUploadFolder={() => folderInputRef.current?.click()}
+          onToggleSelectAll={handleSelectAll}
+          onToggleViewMode={(nextMode) => setViewMode(nextMode)}
+          onRefresh={() => loadDriveSnapshot(true)}
+          onEmptyTrash={() => setIsEmptyTrashModalOpen(true)}
+        />
+      )}
+
       {/* Rename Modal */}
       <RenameModal
         isOpen={Boolean(renameTarget)}
         file={renameTarget}
         onClose={() => setRenameTarget(null)}
-        onSuccess={() => {
+        onSuccess={(newName, updatedNode) => {
+          const targetId = renameTarget?.id;
           setRenameTarget(null);
-          loadFiles();
+          if (targetId) {
+            updateDriveSnapshot((prev) =>
+              prev
+                ? renameNodeInSnapshot(
+                    prev,
+                    targetId,
+                    updatedNode?.name || newName,
+                    updatedNode?.updatedAt
+                  )
+                : prev
+            );
+          }
         }}
       />
 
@@ -1465,11 +1834,41 @@ export default function DrivePage() {
         isOpen={Boolean(moveCopyTarget)}
         mode={moveCopyTarget?.mode || "move"}
         file={moveCopyTarget?.file || null}
+        cachedNodes={driveSnapshot?.nodes}
+        onFolderCreated={(folder) => {
+          updateDriveSnapshot((prev) =>
+            prev ? upsertNodesInSnapshot(prev, [folder]) : prev
+          );
+        }}
         onClose={() => setMoveCopyTarget(null)}
-        onSuccess={() => {
+        onSuccess={(result) => {
           setMoveCopyTarget(null);
-          loadFiles();
-          loadStats();
+          if (!result) return;
+          if (result.mode === "move" && result.node) {
+            updateDriveSnapshot((prev) =>
+              prev
+                ? moveNodeInSnapshot(
+                    prev,
+                    result.node.id,
+                    result.node.parentId ?? null,
+                    result.node.ancestors || [],
+                    result.node.updatedAt
+                  )
+                : prev
+            );
+          } else if (result.mode === "copy") {
+            const rawCopied = Array.isArray(result.copiedNodes)
+              ? result.copiedNodes
+              : result.node
+              ? [result.node]
+              : [];
+            if (rawCopied.length > 0) {
+              const normalized = rawCopied.map(normalizeApiNode);
+              updateDriveSnapshot((prev) =>
+                prev ? upsertNodesInSnapshot(prev, normalized) : prev
+              );
+            }
+          }
         }}
       />
     </div>

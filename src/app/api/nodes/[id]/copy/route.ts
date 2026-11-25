@@ -3,9 +3,11 @@ import { z } from "zod";
 import { ObjectId } from "mongodb";
 import { validateSession } from "@/lib/auth/session";
 import { authorize } from "@/lib/authz";
-import { getNodeById, copyNode } from "@/lib/nodes/repo";
+import { getNodeById, copyNode, resolveEffectiveDownloadRestrictedMap } from "@/lib/nodes/repo";
+import { collections } from "@/lib/db";
 import { logAudit } from "@/lib/audit";
 import { okResponse, errorResponse, UnauthorizedError, NotFoundError } from "@/lib/http";
+import { formatBytes, formatDate } from "@/lib/utils";
 
 const copySchema = z.object({
   targetParentId: z.string().nullable().optional(),
@@ -57,16 +59,44 @@ export async function POST(
       },
     });
 
+    const createdDocs = [copiedNode];
+    if (copiedNode.type === "folder") {
+      const nodesCol = await collections.nodes();
+      const descendants = await nodesCol
+        .find({ ancestors: copiedNode._id, ownerId: auth.user._id, status: "ready" })
+        .toArray();
+      createdDocs.push(...descendants);
+    }
+    const restrictionMap = await resolveEffectiveDownloadRestrictedMap(createdDocs);
+    const copiedNodes = createdDocs.map((n) => {
+      const restriction = restrictionMap.get(n._id.toString());
+      return {
+        id: n._id.toString(),
+        name: n.name,
+        type: n.type,
+        size: n.size,
+        sizeFormatted: n.type === "folder" ? "" : formatBytes(n.size),
+        mime: n.mime,
+        category: n.category,
+        parentId: n.parentId ? n.parentId.toString() : null,
+        ancestors: n.ancestors.map((a) => a.toString()),
+        status: n.status,
+        health: n.health,
+        protection: n.protection,
+        isStarred: false,
+        downloadRestricted: Boolean(restriction?.effective),
+        downloadRestrictedInherited: Boolean(restriction?.inherited),
+        ownDownloadRestricted: null,
+        createdAt: n.createdAt,
+        updatedAt: n.updatedAt,
+        updatedAtFormatted: formatDate(n.updatedAt),
+        lastAccessedAt: n.lastAccessedAt,
+      };
+    });
+
     return okResponse({
-      node: {
-        id: copiedNode._id.toString(),
-        name: copiedNode.name,
-        type: copiedNode.type,
-        size: copiedNode.size,
-        mime: copiedNode.mime,
-        category: copiedNode.category,
-        parentId: copiedNode.parentId ? copiedNode.parentId.toString() : null,
-      },
+      node: copiedNodes[0],
+      copiedNodes,
     });
   } catch (err) {
     return errorResponse(err);

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useRef, useEffect } from "react";
+import React, { useState, useRef, useEffect, useCallback } from "react";
 import { useProtectedStreamUrl } from "@/lib/useProtectedStreamUrl";
 import {
   ZoomIn,
@@ -26,6 +26,7 @@ interface ImageViewerProps {
   downloadUrl?: string;
   allowDownload?: boolean;
   streamTicketUrl?: string;
+  fitParent?: boolean;
 }
 
 function sanitizeSvgToBlobUrl(rawText: string): string | null {
@@ -107,6 +108,7 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
   downloadUrl,
   allowDownload,
   streamTicketUrl,
+  fitParent = false,
 }) => {
   const canDownload = allowDownload ?? Boolean(downloadUrl);
   const [retryKey, setRetryKey] = useState(0);
@@ -199,16 +201,53 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
     setIsDragging(false);
   };
 
-  const toggleFullscreen = () => {
+  useEffect(() => {
+    const handleFullscreenChange = () => {
+      const fsEl = document.fullscreenElement || (document as any).webkitFullscreenElement;
+      setIsFullscreen(Boolean(fsEl));
+    };
+
+    document.addEventListener("fullscreenchange", handleFullscreenChange);
+    document.addEventListener("webkitfullscreenchange", handleFullscreenChange);
+    return () => {
+      document.removeEventListener("fullscreenchange", handleFullscreenChange);
+      document.removeEventListener("webkitfullscreenchange", handleFullscreenChange);
+    };
+  }, []);
+
+  const toggleFullscreen = useCallback(() => {
     if (!containerRef.current) return;
-    if (!document.fullscreenElement) {
-      containerRef.current.requestFullscreen().catch(() => {});
-      setIsFullscreen(true);
+    const fsEl = document.fullscreenElement || (document as any).webkitFullscreenElement;
+    if (!fsEl && !isFullscreen) {
+      if (containerRef.current.requestFullscreen) {
+        containerRef.current.requestFullscreen().catch(() => setIsFullscreen(true));
+      } else if ((containerRef.current as any).webkitRequestFullscreen) {
+        (containerRef.current as any).webkitRequestFullscreen();
+      } else {
+        setIsFullscreen(true);
+      }
     } else {
-      document.exitFullscreen().catch(() => {});
-      setIsFullscreen(false);
+      if (fsEl && document.exitFullscreen) {
+        document.exitFullscreen().catch(() => setIsFullscreen(false));
+      } else if (fsEl && (document as any).webkitExitFullscreen) {
+        (document as any).webkitExitFullscreen();
+      } else {
+        setIsFullscreen(false);
+      }
     }
-  };
+  }, [isFullscreen]);
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && isFullscreen) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        toggleFullscreen();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown, true);
+    return () => window.removeEventListener("keydown", handleKeyDown, true);
+  }, [isFullscreen, toggleFullscreen]);
 
   // Image load error fallback handler
   const handleImageError = async () => {
@@ -253,13 +292,19 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
       onMouseUp={handleMouseUp}
       onMouseLeave={handleMouseUp}
       onContextMenu={(e) => e.preventDefault()}
-      className={`relative w-full h-[65vh] md:h-[70vh] flex items-center justify-center p-4 overflow-hidden select-none transition-colors duration-200 ${getBackgroundClass()} ${
+      className={`flex items-center justify-center overflow-hidden select-none transition-colors duration-200 ${getBackgroundClass()} ${
+        isFullscreen
+          ? "fixed inset-0 z-[99999] w-full h-[100dvh] rounded-none p-2 sm:p-4"
+          : fitParent
+          ? "relative w-full h-full flex-1 min-h-0 p-2 sm:p-4"
+          : "relative w-full h-[65dvh] md:h-[72dvh] min-h-[300px] p-3 sm:p-4"
+      } ${
         zoom > 1 ? (isDragging ? "cursor-grabbing" : "cursor-grab") : "cursor-default"
       }`}
     >
       {/* Top Floating Pro Toolbar */}
-      <div className="absolute top-4 inset-x-0 z-30 flex items-center justify-center pointer-events-none">
-        <div className="flex items-center gap-1 sm:gap-1.5 p-1.5 rounded-2xl bg-black/80 backdrop-blur-xl border border-white/15 text-white shadow-2xl pointer-events-auto">
+      <div className="absolute top-2.5 sm:top-4 inset-x-0 px-2 z-30 flex items-center justify-center pointer-events-none">
+        <div className="max-w-full flex flex-wrap items-center justify-center gap-0.5 sm:gap-1.5 p-1 sm:p-1.5 rounded-2xl bg-black/80 backdrop-blur-xl border border-white/15 text-white shadow-2xl pointer-events-auto">
           <button
             onClick={() => handleZoom(0.25)}
             className="p-1.5 hover:bg-white/15 rounded-xl transition-all cursor-pointer"
@@ -407,7 +452,7 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
             }) scaleY(${flipV ? -1 : 1})`,
             transition: isDragging ? "none" : "transform 0.15s ease-out",
           }}
-          className="max-h-[60vh] max-w-full flex items-center justify-center will-change-transform"
+          className="w-full h-full flex items-center justify-center will-change-transform"
         >
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img
@@ -421,7 +466,7 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
             onContextMenu={(e) => e.preventDefault()}
             onLoad={() => setIsLoading(false)}
             onError={handleImageError}
-            className={`max-h-[60vh] max-w-full rounded-2xl object-contain shadow-2xl pointer-events-auto transition-opacity duration-200 ${
+            className={`max-h-full max-w-full rounded-2xl object-contain shadow-2xl pointer-events-auto transition-opacity duration-200 ${
               isLoading ? "opacity-0" : "opacity-100"
             }`}
           />

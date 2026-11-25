@@ -8,7 +8,7 @@ interface RenameModalProps {
   isOpen: boolean;
   file: CloudFile | null;
   onClose: () => void;
-  onSuccess: (newName: string) => void;
+  onSuccess: (newName: string, updatedNode?: any) => void;
 }
 
 export const RenameModal: React.FC<RenameModalProps> = ({
@@ -70,7 +70,7 @@ export const RenameModal: React.FC<RenameModalProps> = ({
         setError(data.error || "Failed to rename item");
         return;
       }
-      onSuccess(trimmed);
+      onSuccess(data.node?.name || trimmed, data.node);
       onClose();
     } catch {
       setError("Network error while renaming");

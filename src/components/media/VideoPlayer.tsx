@@ -23,6 +23,7 @@ interface VideoPlayerProps {
   filename: string;
   allowDownload?: boolean;
   streamTicketUrl?: string;
+  fitParent?: boolean;
 }
 
 function formatTime(seconds: number): string {
@@ -41,6 +42,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   filename,
   allowDownload = true,
   streamTicketUrl,
+  fitParent = false,
 }) => {
   const videoRef = useRef<HTMLVideoElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -209,16 +211,53 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     resetHideTimer();
   };
 
-  const toggleFullscreen = () => {
+  useEffect(() => {
+    const handleFullscreenChange = () => {
+      const fsEl = document.fullscreenElement || (document as any).webkitFullscreenElement;
+      setIsFullscreen(Boolean(fsEl));
+    };
+
+    document.addEventListener("fullscreenchange", handleFullscreenChange);
+    document.addEventListener("webkitfullscreenchange", handleFullscreenChange);
+    return () => {
+      document.removeEventListener("fullscreenchange", handleFullscreenChange);
+      document.removeEventListener("webkitfullscreenchange", handleFullscreenChange);
+    };
+  }, []);
+
+  const toggleFullscreen = useCallback(() => {
     if (!containerRef.current) return;
-    if (!document.fullscreenElement) {
-      containerRef.current.requestFullscreen().catch(() => {});
-      setIsFullscreen(true);
+    const fsEl = document.fullscreenElement || (document as any).webkitFullscreenElement;
+    if (!fsEl && !isFullscreen) {
+      if (containerRef.current.requestFullscreen) {
+        containerRef.current.requestFullscreen().catch(() => setIsFullscreen(true));
+      } else if ((containerRef.current as any).webkitRequestFullscreen) {
+        (containerRef.current as any).webkitRequestFullscreen();
+      } else {
+        setIsFullscreen(true);
+      }
     } else {
-      document.exitFullscreen().catch(() => {});
-      setIsFullscreen(false);
+      if (fsEl && document.exitFullscreen) {
+        document.exitFullscreen().catch(() => setIsFullscreen(false));
+      } else if (fsEl && (document as any).webkitExitFullscreen) {
+        (document as any).webkitExitFullscreen();
+      } else {
+        setIsFullscreen(false);
+      }
     }
-  };
+  }, [isFullscreen]);
+
+  useEffect(() => {
+    const handleCaptureEsc = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && isFullscreen) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        toggleFullscreen();
+      }
+    };
+    window.addEventListener("keydown", handleCaptureEsc, true);
+    return () => window.removeEventListener("keydown", handleCaptureEsc, true);
+  }, [isFullscreen, toggleFullscreen]);
 
   const togglePictureInPicture = async () => {
     if (!videoRef.current) return;
@@ -271,7 +310,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       onDragStart={(e) => {
         if (!allowDownload) e.preventDefault();
       }}
-      className="relative w-full h-[62vh] md:h-[68vh] bg-black rounded-2xl overflow-hidden flex items-center justify-center select-none group shadow-2xl"
+      className={`bg-black overflow-hidden flex items-center justify-center select-none group shadow-2xl ${
+        isFullscreen
+          ? "fixed inset-0 z-[99999] w-full h-[100dvh] rounded-none"
+          : fitParent
+          ? "relative w-full h-full flex-1 min-h-0 rounded-none"
+          : "relative w-full h-[60dvh] md:h-[68dvh] min-h-[260px] rounded-2xl"
+      }`}
     >
       {streamSrc ? (
         <video
@@ -347,7 +392,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
       {/* Bottom Controls Bar */}
       <div
-        className={`absolute z-20 bottom-0 inset-x-0 bg-gradient-to-t from-black/95 via-black/70 to-transparent p-4 sm:p-5 transition-opacity duration-300 space-y-2.5 ${
+        className={`absolute z-20 bottom-0 inset-x-0 bg-gradient-to-t from-black/95 via-black/70 to-transparent p-2.5 sm:p-5 transition-opacity duration-300 space-y-2 sm:space-y-2.5 ${
           showControls ? "opacity-100 pointer-events-auto" : "opacity-0 pointer-events-none"
         }`}
       >
@@ -388,9 +433,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         </div>
 
         {/* Buttons Row */}
-        <div className="flex items-center justify-between text-white text-xs">
+        <div className="flex items-center justify-between gap-2 text-white text-xs">
           {/* Left Controls: Play, Skip, Volume, Time */}
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-1 sm:gap-3 min-w-0">
             <button
               onClick={togglePlay}
               className="p-1.5 rounded-lg hover:bg-white/15 transition-colors cursor-pointer"
@@ -437,18 +482,18 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 step={0.05}
                 value={isMuted ? 0 : volume}
                 onChange={(e) => handleVolumeChange(parseFloat(e.target.value))}
-                className="w-16 h-1 rounded-full accent-red-500 cursor-pointer transition-all opacity-80 hover:opacity-100"
+                className="hidden sm:block w-16 h-1 rounded-full accent-red-500 cursor-pointer transition-all opacity-80 hover:opacity-100"
               />
             </div>
 
             {/* Timestamps */}
-            <span className="font-mono text-[11px] text-zinc-300 ml-1">
+            <span className="font-mono text-[10px] sm:text-[11px] text-zinc-300 ml-0.5 sm:ml-1 whitespace-nowrap">
               {formatTime(currentTime)} / {formatTime(duration)}
             </span>
           </div>
 
           {/* Right Controls: Speed, PiP, Fullscreen */}
-          <div className="flex items-center gap-2 relative">
+          <div className="flex items-center gap-1 sm:gap-2 relative shrink-0">
             {/* Playback speed selector */}
             <div className="relative">
               <button

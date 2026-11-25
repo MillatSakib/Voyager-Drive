@@ -13,6 +13,7 @@ import {
   Check,
 } from "lucide-react";
 import { CloudFile } from "@/lib/types";
+import { CachedDriveNode, normalizeApiNode } from "@/lib/driveCache";
 
 interface FolderItem {
   id: string;
@@ -25,14 +26,18 @@ interface MoveCopyModalProps {
   isOpen: boolean;
   mode: "move" | "copy";
   file: CloudFile | null;
+  cachedNodes?: CachedDriveNode[];
+  onFolderCreated?: (folder: CachedDriveNode) => void;
   onClose: () => void;
-  onSuccess: () => void;
+  onSuccess: (result?: { mode: "move" | "copy"; node?: any; copiedNodes?: any[] }) => void;
 }
 
 export const MoveCopyModal: React.FC<MoveCopyModalProps> = ({
   isOpen,
   mode,
   file,
+  cachedNodes,
+  onFolderCreated,
   onClose,
   onSuccess,
 }) => {
@@ -50,8 +55,29 @@ export const MoveCopyModal: React.FC<MoveCopyModalProps> = ({
   const [newFolderName, setNewFolderName] = useState("");
   const [createLoading, setCreateLoading] = useState(false);
 
-  // Fetch folders in current directory
+  // Fetch folders in current directory (preferring in-memory JSON cache when available)
   const fetchFolders = async (folderId: string | null) => {
+    if (cachedNodes) {
+      const folderList: FolderItem[] = cachedNodes
+        .filter(
+          (n) =>
+            n.type === "folder" &&
+            n.status === "ready" &&
+            (n.parentId || null) === (folderId || null)
+        )
+        .sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()))
+        .map((n) => ({
+          id: n.id,
+          name: n.name,
+          parentId: n.parentId,
+          ancestors: n.ancestors || [],
+        }));
+      setFolders(folderList);
+      setLoading(false);
+      setError(null);
+      return;
+    }
+
     try {
       setLoading(true);
       setError(null);
@@ -131,7 +157,17 @@ export const MoveCopyModal: React.FC<MoveCopyModalProps> = ({
       if (res.ok && data.ok) {
         setNewFolderName("");
         setCreatingFolder(false);
-        fetchFolders(currentFolderId);
+        if (data.folder) {
+          const created = normalizeApiNode(data.folder);
+          onFolderCreated?.(created);
+          setFolders((prev) =>
+            [...prev, { id: created.id, name: created.name, parentId: created.parentId, ancestors: created.ancestors }].sort(
+              (a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase())
+            )
+          );
+        } else {
+          fetchFolders(currentFolderId);
+        }
       } else {
         setError(data.error || "Failed to create folder");
       }
@@ -164,6 +200,7 @@ export const MoveCopyModal: React.FC<MoveCopyModalProps> = ({
           setError(data.error || "Failed to move item");
           return;
         }
+        onSuccess({ mode: "move", node: data.node });
       } else {
         const res = await fetch(`/api/nodes/${file.id}/copy`, {
           method: "POST",
@@ -175,9 +212,9 @@ export const MoveCopyModal: React.FC<MoveCopyModalProps> = ({
           setError(data.error || "Failed to copy item");
           return;
         }
+        onSuccess({ mode: "copy", node: data.node, copiedNodes: data.copiedNodes });
       }
 
-      onSuccess();
       onClose();
     } catch {
       setError(`Network error while ${mode === "move" ? "moving" : "copying"} item`);

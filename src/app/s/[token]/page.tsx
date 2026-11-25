@@ -921,7 +921,7 @@ export default function ShareViewerPage() {
               {node.category === "image" ||
               node.mime?.startsWith("image/") ||
               /\.(png|jpe?g|gif|webp|svg|bmp|ico|cur|tiff?|avif|apng|heic|heif)$/i.test(node.name) ? (
-                <div className="w-full rounded-3xl border border-slate-200 dark:border-white/10 bg-white/90 dark:bg-zinc-950/90 backdrop-blur-md overflow-hidden shadow-lg p-2">
+                <div className="w-full rounded-3xl border border-slate-200 dark:border-white/10 bg-white/95 dark:bg-zinc-950/95 overflow-hidden shadow-lg p-2">
                   <ImageViewer
                     src={contentUrl}
                     filename={node.name}
@@ -958,8 +958,8 @@ export default function ShareViewerPage() {
                   downloadUrl={canDownloadRoot ? downloadUrl : undefined}
                 />
               ) : node.category === "code" || textContent !== null || isLoadingText ? (
-                <div className="w-full h-[72vh] rounded-3xl border border-slate-200 dark:border-white/10 bg-white/90 dark:bg-zinc-950/90 backdrop-blur-md overflow-hidden shadow-lg p-4 flex flex-col">
-                  <div className="flex items-center justify-between pb-3 mb-2 border-b border-slate-200 dark:border-white/10 text-xs text-slate-500 dark:text-slate-400">
+                <div className="w-full h-[70dvh] min-h-[320px] rounded-3xl border border-slate-200 dark:border-white/10 bg-white/90 dark:bg-zinc-950/90 backdrop-blur-md overflow-hidden shadow-lg p-3 sm:p-4 flex flex-col">
+                  <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 pb-3 mb-2 border-b border-slate-200 dark:border-white/10 text-xs text-slate-500 dark:text-slate-400">
                     <span className="font-semibold text-slate-700 dark:text-zinc-300">File Content Preview</span>
                     <div className="flex items-center gap-2">
                       <button

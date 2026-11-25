@@ -178,7 +178,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                 ? "bg-red-500/15 border-red-500/40 text-red-500 animate-pulse"
                 : "bg-slate-100/90 dark:bg-black/90 border-black/[0.06] dark:border-white/[0.12] text-slate-700 dark:text-slate-300"
             }`}
-            title="Auto logout: Session securely expires after 10 minutes on all devices"
+            title="Auto logout: Session expires after 10 minutes of inactivity"
           >
             <Timer className={`w-3 h-3 sm:w-3.5 sm:h-3.5 ${sessionRemainingSeconds < 120 ? "text-red-500 animate-bounce" : "text-red-500"}`} />
             <span className="font-semibold">

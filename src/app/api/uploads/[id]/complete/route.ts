@@ -1,8 +1,10 @@
 import { NextRequest } from "next/server";
 import { validateSession } from "@/lib/auth/session";
 import { completeUpload } from "@/lib/storage/pipeline";
+import { isNodeDownloadRestrictedEffective } from "@/lib/nodes/repo";
 import { logAudit } from "@/lib/audit";
 import { okResponse, errorResponse, UnauthorizedError } from "@/lib/http";
+import { formatBytes, formatDate } from "@/lib/utils";
 
 export async function POST(
   req: NextRequest,
@@ -23,15 +25,31 @@ export async function POST(
       meta: { name: node.name, size: node.size, digest: node.digest },
     });
 
+    const downloadRestricted = await isNodeDownloadRestrictedEffective(node);
+
     return okResponse({
       node: {
         id: node._id.toString(),
         name: node.name,
+        type: node.type,
         size: node.size,
+        sizeFormatted: formatBytes(node.size),
         mime: node.mime,
         category: node.category,
+        parentId: node.parentId ? node.parentId.toString() : null,
+        ancestors: node.ancestors.map((a) => a.toString()),
         digest: node.digest,
         status: node.status,
+        health: node.health,
+        protection: node.protection,
+        isStarred: false,
+        downloadRestricted,
+        downloadRestrictedInherited: downloadRestricted,
+        ownDownloadRestricted: null,
+        createdAt: node.createdAt,
+        updatedAt: node.updatedAt,
+        updatedAtFormatted: formatDate(node.updatedAt),
+        lastAccessedAt: node.lastAccessedAt,
       },
     });
   } catch (err) {

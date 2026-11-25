@@ -7,6 +7,7 @@ import {
   EyeOff,
   ShieldCheck,
   ArrowRight,
+  ArrowLeft,
   Loader2,
   KeyRound,
   Mail,
@@ -24,7 +25,7 @@ interface LoginScreenProps {
 }
 
 export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
-  const [authMode, setAuthMode] = useState<"login" | "signup">("login");
+  const [authMode, setAuthMode] = useState<"login" | "signup" | "forgot">("login");
 
   // Login state
   const [email, setEmail] = useState("");
@@ -33,6 +34,10 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [shake, setShake] = useState(false);
+
+  // Forgot password state
+  const [forgotEmail, setForgotEmail] = useState("");
+  const [forgotSuccess, setForgotSuccess] = useState<string | null>(null);
 
   // Sign up state
   const [signupName, setSignupName] = useState("");
@@ -209,13 +214,51 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
     }
   };
 
-  const switchAuthMode = (nextMode: "login" | "signup") => {
+  const switchAuthMode = (nextMode: "login" | "signup" | "forgot") => {
     setAuthMode(nextMode);
     setError(null);
     setResendSuccess(null);
+    setForgotSuccess(null);
     setMfaRequired(false);
     setSignupVerificationToken(null);
     setSignupCode("");
+  };
+
+  const handleForgotPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanedEmail = forgotEmail.trim();
+    if (!cleanedEmail) {
+      setError("Please enter your email address");
+      triggerShake();
+      return;
+    }
+
+    setLoading(true);
+    setError(null);
+    setForgotSuccess(null);
+
+    try {
+      const res = await fetch("/api/auth/password/forgot", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: cleanedEmail }),
+      });
+      const data = await res.json();
+      if (res.ok && data.ok) {
+        setForgotSuccess(
+          data.message ||
+            "If an account exists with this email, a password reset link has been sent."
+        );
+      } else {
+        setError(data.error || "Could not process password reset request");
+        triggerShake();
+      }
+    } catch {
+      setError("Failed to connect to authentication server.");
+      triggerShake();
+    } finally {
+      setLoading(false);
+    }
   };
 
   const handleSignupRequest = async (e: React.FormEvent) => {
@@ -622,6 +665,90 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
               </button>
             </p>
           </form>
+        ) : authMode === "forgot" ? (
+          // Forgot Password Screen
+          <form onSubmit={handleForgotPassword} className="space-y-5">
+            <div className="flex flex-col items-center text-center space-y-2">
+              <div className="relative p-3.5 rounded-2xl bg-gradient-to-tr from-red-600 to-rose-600 text-white shadow-xl shadow-red-600/30">
+                <KeyRound className="w-6 h-6 stroke-[2.3]" />
+              </div>
+              <h2 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900 dark:text-white mt-2">
+                Forgot Password
+              </h2>
+              <p className="text-xs sm:text-sm text-slate-500 dark:text-zinc-400">
+                Enter your account email and we&apos;ll send a reset link
+              </p>
+            </div>
+
+            {error && (
+              <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/20 text-red-500 text-xs text-center font-medium">
+                {error}
+              </div>
+            )}
+
+            {forgotSuccess ? (
+              <div className="space-y-4">
+                <div className="p-4 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-600 dark:text-emerald-400 text-xs text-center font-medium space-y-1.5">
+                  <CheckCircle2 className="w-5 h-5 text-emerald-500 mx-auto" />
+                  <p>{forgotSuccess}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => switchAuthMode("login")}
+                  className="w-full py-3 px-4 bg-gradient-to-r from-red-600 via-rose-600 to-red-600 hover:from-red-500 hover:to-rose-500 text-white font-semibold text-sm rounded-xl shadow-lg shadow-red-600/30 transition-all hover:scale-[1.02] active:scale-[0.98] inline-flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <ArrowLeft className="w-4 h-4" />
+                  <span>Back to Sign In</span>
+                </button>
+              </div>
+            ) : (
+              <>
+                <div>
+                  <label className="text-xs font-semibold text-slate-600 dark:text-zinc-400 block mb-1.5">
+                    Email Address
+                  </label>
+                  <div className="relative flex items-center">
+                    <div className="absolute left-3.5 text-slate-400 dark:text-zinc-500 pointer-events-none">
+                      <Mail className="w-4 h-4" />
+                    </div>
+                    <input
+                      type="email"
+                      required
+                      autoFocus
+                      value={forgotEmail}
+                      onChange={(e) => setForgotEmail(e.target.value)}
+                      placeholder="user@example.com"
+                      className="w-full pl-10 pr-4 py-2.5 bg-slate-50 dark:bg-zinc-950 border border-slate-200 dark:border-white/10 rounded-xl text-sm text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-zinc-500 focus:outline-none focus:border-red-500 focus:ring-1 focus:ring-red-500/20 shadow-inner"
+                    />
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={loading}
+                  className="w-full py-3 px-4 bg-gradient-to-r from-red-600 via-rose-600 to-red-600 hover:from-red-500 hover:to-rose-500 text-white font-semibold text-sm rounded-xl shadow-lg shadow-red-600/30 transition-all hover:scale-[1.02] active:scale-[0.98] disabled:opacity-50 inline-flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  {loading ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <>
+                      <span>Send Reset Link</span>
+                      <ArrowRight className="w-4 h-4" />
+                    </>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => switchAuthMode("login")}
+                  className="w-full py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 dark:bg-zinc-900 dark:hover:bg-zinc-800 dark:text-zinc-300 border border-slate-200 dark:border-white/10 rounded-xl text-xs font-semibold transition-colors inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  <span>Back to Sign In</span>
+                </button>
+              </>
+            )}
+          </form>
         ) : !mfaRequired ? (
           // Email + Password Screen
           <form onSubmit={handleInitialLogin} className="space-y-5">
@@ -681,9 +808,21 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onLoginSuccess }) => {
               </div>
 
               <div>
-                <label className="text-xs font-semibold text-slate-600 dark:text-zinc-400 block mb-1.5">
-                  Password
-                </label>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="text-xs font-semibold text-slate-600 dark:text-zinc-400">
+                    Password
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setForgotEmail(email.trim());
+                      switchAuthMode("forgot");
+                    }}
+                    className="text-xs font-semibold text-red-600 dark:text-red-400 hover:text-red-500 hover:underline cursor-pointer"
+                  >
+                    Forgot password?
+                  </button>
+                </div>
                 <div className="relative flex items-center">
                   <div className="absolute left-3.5 text-slate-400 dark:text-zinc-500 pointer-events-none">
                     <KeyRound className="w-4 h-4" />

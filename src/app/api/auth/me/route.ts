@@ -14,20 +14,24 @@ export async function GET(req: NextRequest) {
 
     const { user, session } = auth;
     const now = Date.now();
-    const remainingSessionSeconds = Math.max(0, Math.floor((session.expiresAt.getTime() - now) / 1000));
+    const remainingSessionSeconds = Math.max(0, Math.round((session.expiresAt.getTime() - now) / 1000));
 
-    return okResponse({
-      user: {
-        id: user._id.toString(),
-        email: user.email,
-        name: user.name,
-        role: user.role,
-        totpEnabled: Boolean(user.totp),
-        preferences: user.preferences || { volume: 1, isMuted: false, textWrap: true },
+    return okResponse(
+      {
+        user: {
+          id: user._id.toString(),
+          email: user.email,
+          name: user.name,
+          role: user.role,
+          totpEnabled: Boolean(user.totp),
+          preferences: user.preferences || { volume: 1, isMuted: false, textWrap: true },
+        },
+        remainingSessionSeconds,
+        sessionIdleMinutes: env.SESSION_IDLE_MINUTES,
       },
-      remainingSessionSeconds,
-      sessionIdleMinutes: env.SESSION_IDLE_MINUTES,
-    });
+      200,
+      { "Cache-Control": "no-store" }
+    );
   } catch (err) {
     return errorResponse(err);
   }

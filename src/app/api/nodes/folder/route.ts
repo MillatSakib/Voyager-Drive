@@ -2,9 +2,10 @@ import { NextRequest } from "next/server";
 import { z } from "zod";
 import { ObjectId } from "mongodb";
 import { validateSession } from "@/lib/auth/session";
-import { createFolderNode } from "@/lib/nodes/repo";
+import { createFolderNode, isNodeDownloadRestrictedEffective } from "@/lib/nodes/repo";
 import { logAudit } from "@/lib/audit";
 import { okResponse, errorResponse, UnauthorizedError } from "@/lib/http";
+import { formatDate } from "@/lib/utils";
 
 const createFolderSchema = z.object({
   name: z.string().min(1).max(255),
@@ -33,14 +34,30 @@ export async function POST(req: NextRequest) {
       meta: { name: folder.name },
     });
 
+    const downloadRestricted = await isNodeDownloadRestrictedEffective(folder);
+
     return okResponse({
       folder: {
         id: folder._id.toString(),
         name: folder.name,
         type: folder.type,
+        size: 0,
+        sizeFormatted: "",
+        mime: folder.mime,
+        category: folder.category,
         parentId: folder.parentId ? folder.parentId.toString() : null,
+        ancestors: folder.ancestors.map((a) => a.toString()),
         status: folder.status,
+        health: folder.health,
+        protection: folder.protection,
+        isStarred: false,
+        downloadRestricted,
+        downloadRestrictedInherited: downloadRestricted,
+        ownDownloadRestricted: null,
         createdAt: folder.createdAt,
+        updatedAt: folder.updatedAt,
+        updatedAtFormatted: formatDate(folder.updatedAt),
+        lastAccessedAt: folder.lastAccessedAt,
       },
     });
   } catch (err) {

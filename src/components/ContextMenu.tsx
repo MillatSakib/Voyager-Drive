@@ -15,8 +15,59 @@ import {
   Trash2,
   ShieldAlert,
   ShieldCheck,
+  FolderPlus,
+  Upload,
+  FolderUp,
+  CheckSquare,
+  LayoutGrid,
+  List,
+  RefreshCw,
 } from "lucide-react";
 import { CloudFile } from "@/lib/types";
+
+function useContextMenuDismiss(
+  menuRef: React.RefObject<HTMLDivElement | null>,
+  onClose: () => void
+) {
+  useEffect(() => {
+    const handlePointerDown = (e: MouseEvent | TouchEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        onClose();
+      }
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+
+    const handleScroll = () => {
+      onClose();
+    };
+
+    document.addEventListener("mousedown", handlePointerDown);
+    document.addEventListener("touchstart", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    window.addEventListener("scroll", handleScroll, true);
+    window.addEventListener("resize", handleScroll);
+
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown);
+      document.removeEventListener("touchstart", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("scroll", handleScroll, true);
+      window.removeEventListener("resize", handleScroll);
+    };
+  }, [menuRef, onClose]);
+}
+
+function getClampedPosition(x: number, y: number, menuWidth: number, menuHeight: number) {
+  const winW = typeof window !== "undefined" ? window.innerWidth : 1000;
+  const winH = typeof window !== "undefined" ? window.innerHeight : 1000;
+  return {
+    left: Math.max(10, Math.min(x, winW - menuWidth - 16)),
+    top: Math.max(10, Math.min(y, winH - menuHeight - 16)),
+  };
+}
 
 export interface ContextMenuProps {
   x: number;
@@ -57,42 +108,10 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
 }) => {
   const menuRef = useRef<HTMLDivElement>(null);
 
-  // Close on outside click, escape key, scroll or window resize
-  useEffect(() => {
-    const handlePointerDown = (e: MouseEvent | TouchEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
-        onClose();
-      }
-    };
-
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-
-    const handleScroll = () => {
-      onClose();
-    };
-
-    document.addEventListener("mousedown", handlePointerDown);
-    document.addEventListener("touchstart", handlePointerDown);
-    document.addEventListener("keydown", handleKeyDown);
-    window.addEventListener("scroll", handleScroll, true);
-    window.addEventListener("resize", handleScroll);
-
-    return () => {
-      document.removeEventListener("mousedown", handlePointerDown);
-      document.removeEventListener("touchstart", handlePointerDown);
-      document.removeEventListener("keydown", handleKeyDown);
-      window.removeEventListener("scroll", handleScroll, true);
-      window.removeEventListener("resize", handleScroll);
-    };
-  }, [onClose]);
+  useContextMenuDismiss(menuRef, onClose);
 
   // Viewport boundary clamping
-  const menuWidth = 230;
-  const menuHeight = 440;
-  const clampedX = Math.max(10, Math.min(x, (typeof window !== "undefined" ? window.innerWidth : 1000) - menuWidth - 16));
-  const clampedY = Math.max(10, Math.min(y, (typeof window !== "undefined" ? window.innerHeight : 1000) - menuHeight - 16));
+  const { left: clampedX, top: clampedY } = getClampedPosition(x, y, 230, 440);
 
   return (
     <div
@@ -292,6 +311,189 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           <Trash2 className="w-4 h-4 text-rose-500" />
           <span className="font-medium">Move to Trash</span>
         </button>
+      </div>
+    </div>
+  );
+};
+
+export interface WorkspaceContextMenuProps {
+  x: number;
+  y: number;
+  locationLabel: string;
+  canUploadOrEdit: boolean;
+  isTrashView?: boolean;
+  hasItems: boolean;
+  isAllSelected: boolean;
+  viewMode: "grid" | "list";
+  onClose: () => void;
+  onNewFolder: () => void;
+  onUploadFiles: () => void;
+  onUploadFolder: () => void;
+  onToggleSelectAll: () => void;
+  onToggleViewMode: (nextMode: "grid" | "list") => void;
+  onRefresh: () => void;
+  onEmptyTrash?: () => void;
+}
+
+export const WorkspaceContextMenu: React.FC<WorkspaceContextMenuProps> = ({
+  x,
+  y,
+  locationLabel,
+  canUploadOrEdit,
+  isTrashView = false,
+  hasItems,
+  isAllSelected,
+  viewMode,
+  onClose,
+  onNewFolder,
+  onUploadFiles,
+  onUploadFolder,
+  onToggleSelectAll,
+  onToggleViewMode,
+  onRefresh,
+  onEmptyTrash,
+}) => {
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  useContextMenuDismiss(menuRef, onClose);
+
+  const { left: clampedX, top: clampedY } = getClampedPosition(x, y, 230, 310);
+
+  return (
+    <div
+      ref={menuRef}
+      style={{ left: `${clampedX}px`, top: `${clampedY}px` }}
+      onClick={(e) => e.stopPropagation()}
+      onContextMenu={(e) => e.preventDefault()}
+      className="fixed z-[9999] w-56 rounded-2xl bg-white/95 dark:bg-[#18191c]/95 backdrop-blur-xl border border-slate-200/80 dark:border-white/10 shadow-2xl p-1.5 text-xs select-none animate-in fade-in zoom-in-95 duration-100"
+    >
+      {/* Workspace Location Header */}
+      <div className="px-3 py-2 border-b border-slate-100 dark:border-white/5 mb-1 flex items-center justify-between gap-2">
+        <span className="font-semibold text-slate-800 dark:text-zinc-200 truncate" title={locationLabel}>
+          {locationLabel}
+        </span>
+        <span className="text-[10px] uppercase font-mono px-1.5 py-0.5 rounded bg-slate-100 dark:bg-white/10 text-slate-500 dark:text-zinc-400 shrink-0">
+          {isTrashView ? "Trash" : "Drive"}
+        </span>
+      </div>
+
+      <div className="space-y-0.5">
+        {/* New Folder */}
+        <button
+          type="button"
+          disabled={!canUploadOrEdit}
+          onClick={() => {
+            onClose();
+            onNewFolder();
+          }}
+          className="w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-slate-700 dark:text-zinc-200 hover:bg-red-500/10 hover:text-red-600 dark:hover:text-red-400 transition-colors cursor-pointer text-left disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-slate-700 dark:disabled:hover:text-zinc-200"
+          title={canUploadOrEdit ? "Create a new folder" : "Folder creation not available in this view"}
+        >
+          <FolderPlus className="w-4 h-4 text-red-500" />
+          <span className="font-medium">New Folder</span>
+        </button>
+
+        <div className="my-1 border-t border-slate-100 dark:border-white/5" />
+
+        {/* Upload Files */}
+        <button
+          type="button"
+          disabled={!canUploadOrEdit}
+          onClick={() => {
+            onClose();
+            onUploadFiles();
+          }}
+          className="w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-slate-700 dark:text-zinc-200 hover:bg-red-500/10 hover:text-red-600 dark:hover:text-red-400 transition-colors cursor-pointer text-left disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-slate-700 dark:disabled:hover:text-zinc-200"
+          title={canUploadOrEdit ? "Upload files here" : "Upload not available in this view"}
+        >
+          <Upload className="w-4 h-4 text-emerald-500" />
+          <span className="font-medium">Upload Files</span>
+        </button>
+
+        {/* Upload Folder */}
+        <button
+          type="button"
+          disabled={!canUploadOrEdit}
+          onClick={() => {
+            onClose();
+            onUploadFolder();
+          }}
+          className="w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-slate-700 dark:text-zinc-200 hover:bg-red-500/10 hover:text-red-600 dark:hover:text-red-400 transition-colors cursor-pointer text-left disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-slate-700 dark:disabled:hover:text-zinc-200"
+          title={canUploadOrEdit ? "Upload a folder here" : "Folder upload not available in this view"}
+        >
+          <FolderUp className="w-4 h-4 text-amber-500" />
+          <span className="font-medium">Upload Folder</span>
+        </button>
+
+        <div className="my-1 border-t border-slate-100 dark:border-white/5" />
+
+        {/* Select All / Deselect All */}
+        {hasItems && (
+          <button
+            type="button"
+            onClick={() => {
+              onClose();
+              onToggleSelectAll();
+            }}
+            className="w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-slate-700 dark:text-zinc-200 hover:bg-red-500/10 hover:text-red-600 dark:hover:text-red-400 transition-colors cursor-pointer text-left"
+          >
+            <CheckSquare className="w-4 h-4 text-indigo-500" />
+            <span className="font-medium">{isAllSelected ? "Deselect All" : "Select All"}</span>
+          </button>
+        )}
+
+        {/* View Mode Switch */}
+        <button
+          type="button"
+          onClick={() => {
+            onClose();
+            onToggleViewMode(viewMode === "grid" ? "list" : "grid");
+          }}
+          className="w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-slate-700 dark:text-zinc-200 hover:bg-red-500/10 hover:text-red-600 dark:hover:text-red-400 transition-colors cursor-pointer text-left"
+        >
+          {viewMode === "grid" ? (
+            <>
+              <List className="w-4 h-4 text-blue-500" />
+              <span className="font-medium">Switch to List View</span>
+            </>
+          ) : (
+            <>
+              <LayoutGrid className="w-4 h-4 text-blue-500" />
+              <span className="font-medium">Switch to Grid View</span>
+            </>
+          )}
+        </button>
+
+        {/* Sync from Server */}
+        <button
+          type="button"
+          onClick={() => {
+            onClose();
+            onRefresh();
+          }}
+          className="w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-slate-700 dark:text-zinc-200 hover:bg-red-500/10 hover:text-red-600 dark:hover:text-red-400 transition-colors cursor-pointer text-left"
+        >
+          <RefreshCw className="w-4 h-4 text-teal-500" />
+          <span className="font-medium">Refresh / Sync</span>
+        </button>
+
+        {/* Empty Trash (only in Trash view when items exist) */}
+        {isTrashView && hasItems && onEmptyTrash && (
+          <>
+            <div className="my-1 border-t border-slate-100 dark:border-white/5" />
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onEmptyTrash();
+              }}
+              className="w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 dark:hover:bg-rose-500/20 transition-colors cursor-pointer text-left"
+            >
+              <Trash2 className="w-4 h-4 text-rose-500" />
+              <span className="font-medium">Empty Trash</span>
+            </button>
+          </>
+        )}
       </div>
     </div>
   );
