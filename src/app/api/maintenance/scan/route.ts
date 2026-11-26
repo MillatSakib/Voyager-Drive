@@ -2,10 +2,10 @@ import { NextRequest } from "next/server";
 import { z } from "zod";
 import { ObjectId } from "mongodb";
 import { validateSession } from "@/lib/auth/session";
-import { collections } from "@/lib/db";
+import { collections, requireObjectId } from "@/lib/db";
 import { scanStorage } from "@/lib/storage/heal";
 import { logAudit } from "@/lib/audit";
-import { okResponse, errorResponse, UnauthorizedError, NotFoundError } from "@/lib/http";
+import { okResponse, errorResponse, UnauthorizedError, NotFoundError, BadRequestError } from "@/lib/http";
 
 export const maxDuration = 60;
 export const dynamic = "force-dynamic";
@@ -26,7 +26,9 @@ export async function POST(req: NextRequest) {
     const body = await req.json().catch(() => ({}));
     const parsed = scanSchema.parse(body);
 
-    const bucketId = parsed.bucketId ? new ObjectId(parsed.bucketId) : undefined;
+    const bucketId = parsed.bucketId
+      ? requireObjectId(parsed.bucketId, () => new BadRequestError("Invalid bucket ID"))
+      : undefined;
     if (bucketId && !isSystemAdmin) {
       const bucketsCol = await collections.buckets();
       const bucket = await bucketsCol.findOne({ _id: bucketId, ownerId: auth.user._id });
@@ -37,7 +39,9 @@ export async function POST(req: NextRequest) {
 
     const result = await scanStorage({
       bucketId,
-      fileId: parsed.fileId ? new ObjectId(parsed.fileId) : undefined,
+      fileId: parsed.fileId
+        ? requireObjectId(parsed.fileId, () => new BadRequestError("Invalid file ID"))
+        : undefined,
       ownerId: isSystemAdmin ? undefined : auth.user._id,
       limit: parsed.limit,
     });

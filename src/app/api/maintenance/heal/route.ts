@@ -1,10 +1,10 @@
 import { NextRequest } from "next/server";
 import { z } from "zod";
-import { ObjectId } from "mongodb";
 import { validateSession } from "@/lib/auth/session";
+import { requireObjectId } from "@/lib/db";
 import { healStorage } from "@/lib/storage/heal";
 import { logAudit } from "@/lib/audit";
-import { okResponse, errorResponse, UnauthorizedError } from "@/lib/http";
+import { okResponse, errorResponse, UnauthorizedError, BadRequestError } from "@/lib/http";
 
 export const maxDuration = 60;
 export const dynamic = "force-dynamic";
@@ -24,7 +24,9 @@ export async function POST(req: NextRequest) {
     const parsed = healSchema.parse(body);
 
     const result = await healStorage({
-      fileId: parsed.fileId ? new ObjectId(parsed.fileId) : undefined,
+      fileId: parsed.fileId
+        ? requireObjectId(parsed.fileId, () => new BadRequestError("Invalid file ID"))
+        : undefined,
       ownerId: isSystemAdmin ? undefined : auth.user._id,
     });
 

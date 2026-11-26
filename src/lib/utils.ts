@@ -415,7 +415,12 @@ export class HttpRequestError extends Error {
 }
 
 export function isRetryableHttpStatus(status: number): boolean {
-  return status === 0 || status === 408 || status === 429 || status >= 500;
+  return (
+    status === 0 ||
+    status === 408 ||
+    status === 429 ||
+    (status >= 500 && status !== 501 && status !== 507)
+  );
 }
 
 /**

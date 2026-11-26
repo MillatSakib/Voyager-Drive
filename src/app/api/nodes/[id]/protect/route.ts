@@ -1,9 +1,12 @@
 import { NextRequest } from "next/server";
-import { ObjectId } from "mongodb";
+import { requireObjectId } from "@/lib/db";
 import { validateSession } from "@/lib/auth/session";
 import { replicateNode } from "@/lib/storage/heal";
 import { logAudit } from "@/lib/audit";
-import { okResponse, errorResponse, UnauthorizedError } from "@/lib/http";
+import { okResponse, errorResponse, UnauthorizedError, NotFoundError } from "@/lib/http";
+
+export const maxDuration = 60;
+export const dynamic = "force-dynamic";
 
 export async function POST(
   req: NextRequest,
@@ -14,7 +17,7 @@ export async function POST(
     if (!auth) throw new UnauthorizedError("Not authenticated");
 
     const { id } = await params;
-    const nodeId = new ObjectId(id);
+    const nodeId = requireObjectId(id, () => new NotFoundError("File not found"));
 
     await replicateNode(nodeId, auth.user._id);
 

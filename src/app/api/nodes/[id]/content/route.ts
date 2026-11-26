@@ -1,20 +1,20 @@
 import { NextRequest, NextResponse } from "next/server";
 import { ObjectId } from "mongodb";
-import { collections } from "@/lib/db";
 import { validateSession } from "@/lib/auth/session";
-import { authorize } from "@/lib/authz";
 import {
   getNodeById,
   isNodeDownloadRestrictedEffective,
-  resolveShareNodeDownloadAllowed,
+  authorizeNodeViewOrShareAccess,
 } from "@/lib/nodes/repo";
 import { parseRange } from "@/lib/stream/range";
 import { createContentStream } from "@/lib/stream/engine";
 import { enforceRestrictedInlineMediaGuard } from "@/lib/stream/protect";
-import { buildActiveShareMongoFilter, isShareCurrentlyActive } from "@/lib/shares/repo";
 import { logAudit } from "@/lib/audit";
 import { errorResponse, UnauthorizedError, NotFoundError, ForbiddenError } from "@/lib/http";
-import { getMimeTypeFromFilename, escapeRegex } from "@/lib/utils";
+import { getMimeTypeFromFilename } from "@/lib/utils";
+
+export const maxDuration = 60;
+export const dynamic = "force-dynamic";
 
 const INLINE_ALLOWED_MIMES = new Set([
   "image/png",
@@ -73,10 +73,13 @@ async function handleFileServing(
   isHead: boolean
 ) {
   try {
-    const auth = await validateSession(req);
+    const auth = await validateSession(req, { touchMinIntervalMs: 30_000 });
     if (!auth) throw new UnauthorizedError("Not authenticated");
 
     const { id } = await paramsPromise;
+    if (!ObjectId.isValid(id)) {
+      throw new NotFoundError("File not found or not ready");
+    }
     const node = await getNodeById(id);
     if (!node || node.type !== "file" || node.status !== "ready") {
       throw new NotFoundError("File not found or not ready");
@@ -85,40 +88,11 @@ async function handleFileServing(
     const url = new URL(req.url);
     const dispositionParam = url.searchParams.get("disposition") || "inline";
 
-    let isAuthorizedViaShare = false;
-    let shareAllowDownload = true;
-
-    try {
-      authorize(
-        { type: "user", id: auth.user._id, role: auth.user.role, email: auth.user.email },
-        dispositionParam === "attachment" ? "download" : "view",
-        node
-      );
-    } catch (e) {
-      // Check if user has an active, non-expired share on this file or an ancestor
-      const sharesCol = await collections.shares();
-      const emailLower = auth.user.email.toLowerCase();
-      const nodeIdsToCheck = [node._id, ...node.ancestors];
-      const candidateShares = await sharesCol
-        .find({
-          nodeId: { $in: nodeIdsToCheck },
-          ...buildActiveShareMongoFilter(),
-          $or: [
-            { email: emailLower },
-            { email: { $regex: new RegExp(`^${escapeRegex(emailLower)}$`, "i") } },
-            { accessedUserIds: auth.user._id },
-          ],
-        })
-        .toArray();
-      const validShare = candidateShares.find((s) => isShareCurrentlyActive(s));
-      if (validShare) {
-        isAuthorizedViaShare = true;
-        const { allowed } = await resolveShareNodeDownloadAllowed(node, validShare);
-        shareAllowDownload = allowed;
-      } else {
-        throw e;
-      }
-    }
+    const { isAuthorizedViaShare, shareAllowDownload } = await authorizeNodeViewOrShareAccess(
+      auth.user,
+      node,
+      dispositionParam === "attachment" ? "download" : "view"
+    );
 
     // MIME safety check
     let effectiveMime = node.mime;

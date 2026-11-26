@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { ObjectId } from "mongodb";
-import { collections } from "@/lib/db";
+import { collections, requireObjectId } from "@/lib/db";
 import { getValidShareByToken, validateShareSession } from "@/lib/shares/repo";
 import { validateSession } from "@/lib/auth/session";
 import { authorize } from "@/lib/authz";
@@ -11,6 +10,9 @@ import { enforceRestrictedInlineMediaGuard } from "@/lib/stream/protect";
 import { logAudit } from "@/lib/audit";
 import { errorResponse, UnauthorizedError, NotFoundError, ForbiddenError } from "@/lib/http";
 import { getMimeTypeFromFilename } from "@/lib/utils";
+
+export const maxDuration = 60;
+export const dynamic = "force-dynamic";
 
 const INLINE_ALLOWED_MIMES = new Set([
   "image/png",
@@ -63,7 +65,7 @@ export async function GET(
       throw new UnauthorizedError("Access is locked");
     }
 
-    const targetNodeId = new ObjectId(nodeId);
+    const targetNodeId = requireObjectId(nodeId, () => new NotFoundError("File not found"));
     const nodesCol = await collections.nodes();
     const node = await nodesCol.findOne({ _id: targetNodeId, status: "ready" });
     if (!node || node.type !== "file") {
@@ -175,17 +177,16 @@ export async function GET(
 
     const parsedRange = parseRange(rangeHeader, node.size);
 
-    // Increment share counters only after authorization, restriction, and Range checks succeed,
-    // and count partial ranges only once at start offset 0 so seeking does not exhaust limits.
     const shouldCountTransfer = !parsedRange || parsedRange.start === 0;
-    if (shouldCountTransfer) {
+    const recordTransferCount = async () => {
+      if (!shouldCountTransfer) return;
       const sharesCol = await collections.shares();
       if (effectiveDisposition === "attachment") {
         await sharesCol.updateOne({ _id: share._id }, { $inc: { downloadCount: 1 } });
       } else {
         await sharesCol.updateOne({ _id: share._id }, { $inc: { viewCount: 1 } });
       }
-    }
+    };
 
     if (parsedRange) {
       const start = parsedRange.start;
@@ -202,6 +203,8 @@ export async function GET(
         signal: req.signal,
       });
 
+      await recordTransferCount();
+
       return new NextResponse(stream, { status: 206, headers });
     }
 
@@ -212,6 +215,8 @@ export async function GET(
       end: node.size - 1,
       signal: req.signal,
     });
+
+    await recordTransferCount();
 
     await logAudit({
       actor: { type: "share", id: share._id.toString(), email: session?.email || share.email },

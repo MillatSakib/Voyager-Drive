@@ -6,10 +6,13 @@ import { cleanupStaleUploads, StaleUploadCleanupResult } from "../storage/pipeli
 import { cleanupExpiredTrash } from "../nodes/repo";
 import { cleanupExpiredShares } from "../shares/repo";
 import { reconcilePhysicalStorage } from "../storage/cleanup";
+import { reconcileClusterStorage } from "../storage/allocator";
 import { processOutbox } from "../mail/outbox";
 
 const CLEANUP_LOCK_ID = "stale_upload_cleanup";
 const SWEEP_COOLDOWN_MS = 10 * 60 * 1000;
+const PROCESS_SWEEP_CHECK_MS = 60 * 1000;
+let lastProcessSweepCheckAt = 0;
 
 /**
  * Removes expired unaccepted user invitations (> 7 days old) so stale "invited" accounts
@@ -50,12 +53,20 @@ export async function cleanupExpiredInvites(maxAgeDays = 7): Promise<number> {
 export async function runStaleUploadSweepIfDue(
   force: boolean = false
 ): Promise<StaleUploadCleanupResult | null> {
+  const nowMs = Date.now();
+  if (!force && process.env.NODE_ENV !== "test" && nowMs - lastProcessSweepCheckAt < PROCESS_SWEEP_CHECK_MS) {
+    return null;
+  }
+  if (!force) {
+    lastProcessSweepCheckAt = nowMs;
+  }
+
   const jobLocksCol = await collections.jobLocks();
-  const now = new Date();
+  const now = new Date(nowMs);
   const owner = crypto.randomBytes(8).toString("hex");
 
   if (!force) {
-    const leaseUntil = new Date(now.getTime() + SWEEP_COOLDOWN_MS);
+    const leaseUntil = new Date(nowMs + SWEEP_COOLDOWN_MS);
     const acquired = await jobLocksCol
       .findOneAndUpdate(
         {
@@ -79,6 +90,7 @@ export async function runStaleUploadSweepIfDue(
       cleanupExpiredShares(7).catch(() => 0),
       cleanupExpiredInvites(7).catch(() => 0),
       reconcilePhysicalStorage({ limitPerBucket: 50 }).catch(() => ({ scanned: 0, deleted: 0 })),
+      reconcileClusterStorage().catch(() => {}),
       processOutbox().catch(() => ({ processed: 0, sent: 0, failed: 0 })),
     ]);
     return uploadRes;

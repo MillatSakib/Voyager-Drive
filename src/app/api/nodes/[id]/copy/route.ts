@@ -4,9 +4,9 @@ import { ObjectId } from "mongodb";
 import { validateSession } from "@/lib/auth/session";
 import { authorize } from "@/lib/authz";
 import { getNodeById, copyNode, resolveEffectiveDownloadRestrictedMap } from "@/lib/nodes/repo";
-import { collections } from "@/lib/db";
+import { collections, requireObjectId } from "@/lib/db";
 import { logAudit } from "@/lib/audit";
-import { okResponse, errorResponse, UnauthorizedError, NotFoundError } from "@/lib/http";
+import { okResponse, errorResponse, UnauthorizedError, NotFoundError, BadRequestError } from "@/lib/http";
 import { formatBytes, formatDate } from "@/lib/utils";
 
 export const maxDuration = 60;
@@ -25,7 +25,7 @@ export async function POST(
     if (!auth) throw new UnauthorizedError("Not authenticated");
 
     const { id } = await params;
-    const nodeId = new ObjectId(id);
+    const nodeId = requireObjectId(id, () => new NotFoundError("Item not found"));
     const node = await getNodeById(nodeId);
     if (!node) throw new NotFoundError("Item not found");
 
@@ -36,18 +36,27 @@ export async function POST(
     );
 
     let targetParentId: ObjectId | null | undefined = undefined;
-    try {
-      const body = await req.json();
-      const parsed = copySchema.safeParse(body);
-      if (parsed.success && parsed.data.targetParentId !== undefined) {
+    const rawBody = await req.text().catch(() => "");
+    if (rawBody.trim().length > 0) {
+      let jsonBody: unknown;
+      try {
+        jsonBody = JSON.parse(rawBody);
+      } catch {
+        throw new BadRequestError("Invalid JSON request body");
+      }
+      const parsed = copySchema.parse(jsonBody);
+      if (parsed.targetParentId !== undefined) {
         targetParentId =
-          parsed.data.targetParentId &&
-          parsed.data.targetParentId !== "null" &&
-          parsed.data.targetParentId !== "root"
-            ? new ObjectId(parsed.data.targetParentId)
+          parsed.targetParentId &&
+          parsed.targetParentId !== "null" &&
+          parsed.targetParentId !== "root"
+            ? requireObjectId(
+                parsed.targetParentId,
+                () => new BadRequestError("Invalid target folder ID")
+              )
             : null;
       }
-    } catch {}
+    }
 
     const copiedNode = await copyNode(nodeId, auth.user._id, targetParentId);
 

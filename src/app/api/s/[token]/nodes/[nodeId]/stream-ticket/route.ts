@@ -1,6 +1,5 @@
 import { NextRequest } from "next/server";
-import { ObjectId } from "mongodb";
-import { collections } from "@/lib/db";
+import { collections, requireObjectId } from "@/lib/db";
 import {
   getValidShareByToken,
   validateShareSession,
@@ -32,7 +31,7 @@ export async function POST(
       throw new UnauthorizedError("Access is locked");
     }
 
-    const targetNodeId = new ObjectId(nodeId);
+    const targetNodeId = requireObjectId(nodeId, () => new NotFoundError("File not found"));
     const nodesCol = await collections.nodes();
     const node = await nodesCol.findOne({ _id: targetNodeId, status: "ready" });
     if (!node || node.type !== "file") {

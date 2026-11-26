@@ -1,11 +1,7 @@
 import { NextRequest } from "next/server";
-import { collections } from "@/lib/db";
 import { validateSession } from "@/lib/auth/session";
-import { authorize } from "@/lib/authz";
-import { getNodeById } from "@/lib/nodes/repo";
-import { escapeRegex } from "@/lib/utils";
+import { getNodeById, authorizeNodeViewOrShareAccess } from "@/lib/nodes/repo";
 import { issueStreamTicket } from "@/lib/stream/protect";
-import { buildActiveShareMongoFilter, isShareCurrentlyActive } from "@/lib/shares/repo";
 import { okResponse, errorResponse, UnauthorizedError, NotFoundError } from "@/lib/http";
 
 export async function POST(
@@ -13,7 +9,7 @@ export async function POST(
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    const auth = await validateSession(req);
+    const auth = await validateSession(req, { touchMinIntervalMs: 30_000 });
     if (!auth) throw new UnauthorizedError("Not authenticated");
 
     const { id } = await params;
@@ -22,31 +18,7 @@ export async function POST(
       throw new NotFoundError("File not found");
     }
 
-    try {
-      authorize(
-        { type: "user", id: auth.user._id, role: auth.user.role, email: auth.user.email },
-        "view",
-        node
-      );
-    } catch (e) {
-      const sharesCol = await collections.shares();
-      const emailLower = auth.user.email.toLowerCase();
-      const candidates = await sharesCol
-        .find({
-          nodeId: { $in: [node._id, ...node.ancestors] },
-          ...buildActiveShareMongoFilter(),
-          $or: [
-            { email: emailLower },
-            { email: { $regex: new RegExp(`^${escapeRegex(emailLower)}$`, "i") } },
-            { accessedUserIds: auth.user._id },
-          ],
-        })
-        .toArray();
-      const validShare = candidates.find((s) => isShareCurrentlyActive(s));
-      if (!validShare) {
-        throw e;
-      }
-    }
+    await authorizeNodeViewOrShareAccess(auth.user, node, "view");
 
     const ticket = issueStreamTicket({
       nodeId: node._id.toString(),

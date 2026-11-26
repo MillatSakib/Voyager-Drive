@@ -1,7 +1,7 @@
 import crypto from "crypto";
 import fs from "fs/promises";
 import path from "path";
-import { ChunkStore, BucketRef, StoredObjectSummary } from "./ChunkStore";
+import { ChunkStore, BucketRef, StoredObjectSummary, BatchDeleteResult } from "./ChunkStore";
 
 export class FsChunkStore implements ChunkStore {
   private baseDir: string;
@@ -46,6 +46,20 @@ export class FsChunkStore implements ChunkStore {
       }
       throw err;
     }
+  }
+
+  async deleteMany(bucket: BucketRef, keys: string[]): Promise<BatchDeleteResult> {
+    const deleted: string[] = [];
+    const errors: string[] = [];
+    for (const key of Array.from(new Set(keys))) {
+      try {
+        await this.delete(bucket, key);
+        deleted.push(key);
+      } catch {
+        errors.push(key);
+      }
+    }
+    return { deleted, errors };
   }
 
   async list(bucket: BucketRef): Promise<StoredObjectSummary[]> {

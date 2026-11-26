@@ -1,7 +1,7 @@
 import crypto from "crypto";
 import { ObjectId } from "mongodb";
 import { fileTypeFromBuffer } from "file-type";
-import { collections, NodeDoc, UploadDoc, ChunkDoc, ChunkCopy } from "../db";
+import { collections, BucketDoc, NodeDoc, UploadDoc, ChunkDoc, ChunkCopy } from "../db";
 import { env } from "../env";
 import { generateDek, wrapDek, unwrapDek } from "../crypto/dek";
 import { encryptChunk } from "../crypto/chunkcrypt";
@@ -13,7 +13,7 @@ import {
 } from "./allocator";
 import { getChunkStore } from "./index";
 import {
-  deleteChunkCopiesAndDoc,
+  deleteChunksBatch,
   deleteStoredCopyOrQueueOrphan,
   sweepOrphanObjects,
   toBucketRef,
@@ -23,6 +23,7 @@ import { chunkCache } from "../stream/cache";
 import { sanitizeNodeName, generateUniqueSuffix } from "../nodes/names";
 import { getFileCategory, getMimeTypeFromFilename } from "../utils";
 import {
+  AppError,
   BadRequestError,
   NotFoundError,
   PayloadTooLargeError,
@@ -57,6 +58,50 @@ export interface InitUploadResult {
   totalChunks: number;
 }
 
+async function probeAndRecoverOfflineBuckets(
+  bucketsCol: Awaited<ReturnType<typeof collections.buckets>>,
+  offlineBuckets: BucketDoc[]
+): Promise<BucketDoc[]> {
+  if (offlineBuckets.length === 0) return [];
+  const store = getChunkStore();
+  const recovered: BucketDoc[] = [];
+
+  await Promise.all(
+    offlineBuckets.map(async (bucket) => {
+      try {
+        const probeRes = await store.probe(toBucketRef(bucket), { timeoutMs: 8_000 });
+        const now = new Date();
+        if (probeRes.ok) {
+          await bucketsCol.updateOne(
+            { _id: bucket._id, status: "offline" },
+            {
+              $set: {
+                status: "active",
+                consecutiveProbeFailures: 0,
+                lastProbeOk: true,
+                lastProbeAt: now,
+                lastProbeMs: probeRes.ms,
+              },
+            }
+          );
+          recovered.push({ ...bucket, status: "active", consecutiveProbeFailures: 0 });
+        } else {
+          await bucketsCol
+            .updateOne(
+              { _id: bucket._id },
+              { $set: { lastProbeOk: false, lastProbeAt: now, lastProbeMs: probeRes.ms } }
+            )
+            .catch(() => {});
+        }
+      } catch {
+        // Ignore single-bucket recovery probe failure
+      }
+    })
+  );
+
+  return recovered;
+}
+
 export async function initUpload(params: InitUploadParams): Promise<InitUploadResult> {
   if (params.size > env.MAX_FILE_BYTES) {
     throw new PayloadTooLargeError(`File size exceeds maximum allowed (${env.MAX_FILE_BYTES} bytes)`);
@@ -89,31 +134,70 @@ export async function initUpload(params: InitUploadParams): Promise<InitUploadRe
       throw new InsufficientCapacityError("Storage quota exceeded for your account");
     }
   }
-  const isSystemAdmin = user && (user.role === "owner" || user.role === "admin");
+  const isSystemAdmin = Boolean(user && (user.role === "owner" || user.role === "admin"));
 
-  const bucketQuery: any = {
-    status: "active",
-    ...(isSystemAdmin
-      ? {
-          $or: [
-            { ownerId: params.ownerId },
-            { ownerId: { $exists: false } },
-            { ownerId: null },
-          ],
+  const allMatching = await bucketsCol
+    .find({
+      $or: [
+        { ownerId: params.ownerId },
+        { ownerId: { $exists: false } },
+        { ownerId: null },
+      ],
+    })
+    .toArray();
+
+  const personalBuckets = allMatching.filter((b) => b.ownerId?.equals(params.ownerId));
+  const sharedBuckets = allMatching.filter((b) => !b.ownerId);
+
+  const tryActivateFromPool = async (pool: BucketDoc[]) => {
+    const active = pool.filter((b) => b.status === "active");
+    const offline = pool.filter((b) => b.status === "offline");
+    const freeSpace = active.reduce(
+      (acc, b) => acc + Math.max(0, b.capacityBytes - (b.usedBytes + b.reservedBytes)),
+      0
+    );
+    if (offline.length > 0 && (active.length === 0 || freeSpace < totalRequiredBytes)) {
+      const recovered = await probeAndRecoverOfflineBuckets(bucketsCol, offline);
+      if (recovered.length > 0) {
+        const activeIds = new Set(active.map((b) => b._id.toString()));
+        for (const b of recovered) {
+          if (!activeIds.has(b._id.toString())) {
+            active.push(b);
+          }
         }
-      : { ownerId: params.ownerId }),
+      }
+    }
+    return { active, offline };
   };
 
-  let activeBuckets = await bucketsCol.find(bucketQuery).toArray();
-  if (activeBuckets.length === 0 && !isSystemAdmin) {
-    activeBuckets = await bucketsCol
-      .find({ status: "active", $or: [{ ownerId: { $exists: false } }, { ownerId: null }] })
-      .toArray();
+  let visibleBuckets = isSystemAdmin ? allMatching : personalBuckets;
+  let { active: activeBuckets, offline: offlineBuckets } = await tryActivateFromPool(visibleBuckets);
+
+  if (!isSystemAdmin && activeBuckets.length === 0 && sharedBuckets.length > 0) {
+    const sharedRes = await tryActivateFromPool(sharedBuckets);
+    if (sharedRes.active.length > 0) {
+      visibleBuckets = sharedBuckets;
+      activeBuckets = sharedRes.active;
+      offlineBuckets = sharedRes.offline;
+    } else if (visibleBuckets.length === 0) {
+      visibleBuckets = sharedBuckets;
+      offlineBuckets = sharedRes.offline;
+    }
   }
 
   if (activeBuckets.length === 0) {
+    if (visibleBuckets.length === 0) {
+      throw new InsufficientCapacityError(
+        "No active Cloudflare R2 storage buckets connected to your account. Please add a bucket first."
+      );
+    }
+    if (offlineBuckets.length > 0) {
+      throw new InsufficientCapacityError(
+        `Your ${offlineBuckets.length} connected Cloudflare R2 bucket${offlineBuckets.length > 1 ? "s are" : " is"} currently offline and unreachable. Check bucket credentials or test connection in Sector Map.`
+      );
+    }
     throw new InsufficientCapacityError(
-      "No active Cloudflare R2 storage buckets connected to your account. Please add a bucket first."
+      "Your connected Cloudflare R2 bucket(s) are set to read-only. Enable an active bucket in Sector Map or add a new bucket to upload."
     );
   }
 
@@ -357,7 +441,17 @@ export async function writeChunk(
         excludeBucketIds: excludedBucketIds,
       });
     } catch (allocErr) {
-      throw lastError || allocErr;
+      if (lastError) {
+        if (lastError instanceof AppError) {
+          throw lastError;
+        }
+        throw new AppError(
+          "Failed to write encrypted chunk to Cloudflare R2 storage. Verify bucket credentials and R2 availability.",
+          502,
+          "STORAGE_UPLOAD_FAILED"
+        );
+      }
+      throw allocErr;
     }
 
     objectKey = `v1/${crypto.randomBytes(16).toString("hex")}`;
@@ -372,6 +466,11 @@ export async function writeChunk(
       putSuccess = true;
     } catch (err) {
       lastError = err;
+      const errDetail = err instanceof Error ? err.message : String(err);
+      console.error(
+        `[writeChunk] R2 put failed for bucket ${reservation.bucket.bucketName} (${reservation.bucket.label}):`,
+        errDetail
+      );
       // Release reservation on failure
       await releaseChunkStorage(reservation.bucket._id, cipherSize, reservation.slot);
       // Exclude this failed bucket and fallback to other available buckets
@@ -384,7 +483,14 @@ export async function writeChunk(
   }
 
   if (!reservation) {
-    throw lastError || new Error("Failed to store chunk across all available buckets");
+    if (lastError instanceof AppError) {
+      throw lastError;
+    }
+    throw new AppError(
+      "Failed to write encrypted chunk to Cloudflare R2 storage. Verify bucket credentials and R2 availability.",
+      502,
+      "STORAGE_UPLOAD_FAILED"
+    );
   }
 
   const copy: ChunkCopy = {
@@ -532,19 +638,24 @@ export async function completeUpload(uploadIdStr: string, userId: ObjectId): Pro
     throw new NotFoundError("Associated file node not found or no longer active");
   }
 
-  // Verify all chunk indexes 0..totalChunks-1 are stored
+  // Verify all chunk indexes 0..totalChunks-1 are stored with at least one usable copy
   const chunksCol = await collections.chunks();
   const storedChunks = await chunksCol
     .find(
       { fileId: node._id, kind: "data" },
-      { projection: { index: 1, plainSize: 1, "copies.sha256": 1 } }
+      { projection: { index: 1, plainSize: 1, "copies.sha256": 1, "copies.state": 1, "copies.objectKey": 1 } }
     )
     .sort({ index: 1 })
     .toArray();
 
   const hasAllContiguous =
     storedChunks.length === upload.totalChunks &&
-    storedChunks.every((c, idx) => c.index === idx);
+    storedChunks.every(
+      (c, idx) =>
+        c.index === idx &&
+        Array.isArray(c.copies) &&
+        c.copies.some((cp) => Boolean(cp.objectKey) && cp.state !== "missing" && cp.state !== "corrupt")
+    );
   if (!hasAllContiguous) {
     throw new BadRequestError(
       `Cannot complete upload: missing chunks (${storedChunks.length}/${upload.totalChunks} stored)`
@@ -769,16 +880,9 @@ async function purgeUploadingNodeAndChunks(
   }
 
   const chunks = await chunksCol.find({ fileId: nodeId }).toArray();
-  let failedChunks = 0;
-  let freedBytes = 0;
-
-  for (const chunk of chunks) {
-    const res = await deleteChunkCopiesAndDoc(chunk);
-    freedBytes += res.freedBytes;
-    if (!res.deleted) {
-      failedChunks++;
-    }
-  }
+  const batchRes = await deleteChunksBatch(chunks);
+  const failedChunks = batchRes.failedChunkCount;
+  const freedBytes = batchRes.freedBytes;
 
   if (failedChunks === 0) {
     await nodesCol.deleteOne({ _id: nodeId });
@@ -925,11 +1029,10 @@ export async function cleanupStaleUploads(options: {
         .project({ _id: 1 })
         .toArray();
       const existingSet = new Set(existingNodes.map((n) => n._id.toString()));
-      for (const c of agedChunks) {
-        if (!existingSet.has(c.fileId.toString())) {
-          const res = await deleteChunkCopiesAndDoc(c);
-          freedBytes += res.freedBytes;
-        }
+      const orphanChunks = agedChunks.filter((c) => !existingSet.has(c.fileId.toString()));
+      if (orphanChunks.length > 0) {
+        const res = await deleteChunksBatch(orphanChunks);
+        freedBytes += res.freedBytes;
       }
     }
   }

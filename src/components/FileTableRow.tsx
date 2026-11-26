@@ -17,14 +17,14 @@ import {
   Folder,
   FolderOpen,
   Check,
-  Play,
   ShieldAlert,
+  Loader2,
 } from "lucide-react";
 import { CloudFile } from "@/lib/types";
 import { formatDate, downloadFile } from "@/lib/utils";
 import { isPdfFile } from "@/lib/pdfjs";
 import { PdfThumbnail } from "./media/PdfThumbnail";
-import { useProtectedStreamUrl } from "@/lib/useProtectedStreamUrl";
+import { getCardPreviewConfig, useProtectedStreamUrl } from "@/lib/useProtectedStreamUrl";
 
 interface FileTableRowProps {
   file: CloudFile;
@@ -34,6 +34,7 @@ interface FileTableRowProps {
   onToggleStar?: (key: string) => void;
   onCopyLink?: (file: CloudFile) => void;
   isSelected?: boolean;
+  isStarring?: boolean;
   onToggleSelect?: (key: string) => void;
   onContextMenu?: (e: React.MouseEvent, file: CloudFile) => void;
   readOnly?: boolean;
@@ -47,22 +48,27 @@ export const FileTableRow: React.FC<FileTableRowProps> = ({
   onToggleStar,
   onCopyLink,
   isSelected = false,
+  isStarring = false,
   onToggleSelect,
   onContextMenu,
   readOnly = false,
 }) => {
   const [imgError, setImgError] = useState(false);
-  const [videoError, setVideoError] = useState(false);
   const [pdfThumbError, setPdfThumbError] = useState(false);
-  const previewSrc = file.previewUrl || (file.id ? `/api/nodes/${file.id}/content?disposition=inline` : undefined);
-  const isImage = file.category === "image" || /\.(png|jpe?g|gif|webp|svg|bmp|ico|cur|tiff?|avif|apng|heic|heif)$/i.test(file.name);
+  const {
+    previewSrc,
+    isImage,
+    isRestricted,
+    directThumbSrc,
+    requiresStreamTicketForCardImg,
+  } = getCardPreviewConfig(file);
   const isPdf = isPdfFile(file.name, file.contentType);
-  const isRestricted = Boolean(file.downloadRestricted || file.allowDownload === false);
-  const { resolvedSrc: resolvedImgSrc } = useProtectedStreamUrl({
+  const { resolvedSrc: resolvedFallbackImgSrc } = useProtectedStreamUrl({
     src: previewSrc || "",
     allowDownload: !isRestricted,
-    enabled: Boolean(previewSrc && isImage && !imgError),
+    enabled: Boolean(requiresStreamTicketForCardImg && !imgError),
   });
+  const rowImgSrc = directThumbSrc || resolvedFallbackImgSrc;
 
   const getIcon = (category: string) => {
     switch (category) {
@@ -137,47 +143,41 @@ export const FileTableRow: React.FC<FileTableRowProps> = ({
         <div className="flex items-center gap-3">
           {!readOnly && (
             <button
+              type="button"
+              disabled={isStarring}
               onClick={(e) => {
                 e.stopPropagation();
                 onToggleStar?.(file.key);
               }}
-              className={`transition-colors cursor-pointer ${
+              className={`transition-colors disabled:opacity-60 cursor-pointer ${
                 file.isStarred
                   ? "text-amber-500 dark:text-amber-400"
                   : "text-slate-400 hover:text-amber-500"
               }`}
+              title={isStarring ? "Updating star..." : "Toggle star"}
             >
-              <Star
-                className={`w-4 h-4 ${file.isStarred ? "fill-amber-400" : ""}`}
-              />
+              {isStarring ? (
+                <Loader2 className="w-4 h-4 animate-spin text-amber-500" />
+              ) : (
+                <Star
+                  className={`w-4 h-4 ${file.isStarred ? "fill-amber-400" : ""}`}
+                />
+              )}
             </button>
           )}
-          {isImage && resolvedImgSrc && !imgError ? (
+          {isImage && rowImgSrc && !imgError ? (
             <div className="w-8 h-8 rounded-lg overflow-hidden shrink-0 border border-black/10 dark:border-white/10 bg-slate-100 dark:bg-black/60 flex items-center justify-center shadow-sm">
               {/* eslint-disable-next-line @next/next/no-img-element */}
               <img
-                src={resolvedImgSrc}
+                src={rowImgSrc}
                 alt={file.name}
                 draggable={!isRestricted}
                 onContextMenu={isRestricted ? (e) => e.preventDefault() : undefined}
                 loading="lazy"
+                decoding="async"
                 className="w-full h-full object-cover"
                 onError={() => setImgError(true)}
               />
-            </div>
-          ) : file.category === "video" && previewSrc && !videoError && !isRestricted ? (
-            <div className="relative w-8 h-8 rounded-lg overflow-hidden shrink-0 border border-black/10 dark:border-white/10 bg-black flex items-center justify-center shadow-sm">
-              <video
-                src={`${previewSrc}#t=0.5`}
-                preload="metadata"
-                muted
-                playsInline
-                className="w-full h-full object-cover pointer-events-none"
-                onError={() => setVideoError(true)}
-              />
-              <div className="absolute inset-0 flex items-center justify-center bg-black/30 pointer-events-none">
-                <Play className="w-2.5 h-2.5 fill-white text-white ml-0.5" />
-              </div>
             </div>
           ) : isPdf && previewSrc && !pdfThumbError ? (
             <div className="w-8 h-8 rounded-lg overflow-hidden shrink-0 border border-black/10 dark:border-white/10 bg-white flex items-center justify-center shadow-sm">

@@ -39,6 +39,9 @@ export interface StorageStats {
   bucketName: string;
   accountId?: string;
   bucketsCount?: number;
+  activeBucketsCount?: number;
+  offlineBucketsCount?: number;
+  readonlyBucketsCount?: number;
 }
 
 export interface UploadProgressItem {

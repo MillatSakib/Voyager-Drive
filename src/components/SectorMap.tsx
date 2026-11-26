@@ -13,6 +13,7 @@ import {
   AlertTriangle,
   Plus,
   Trash2,
+  Loader2,
 } from "lucide-react";
 import { formatBytes } from "@/lib/utils";
 import { AddBucketModal } from "./AddBucketModal";
@@ -44,9 +45,14 @@ interface SectorMapProps {
 export const SectorMap: React.FC<SectorMapProps> = ({ onBucketAdded }) => {
   const [buckets, setBuckets] = useState<BucketSector[]>([]);
   const [loading, setLoading] = useState(true);
+  const [hasLoaded, setHasLoaded] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [isScanning, setIsScanning] = useState(false);
   const [isHealing, setIsHealing] = useState(false);
   const [isCleaningUploads, setIsCleaningUploads] = useState(false);
+  const [isProbingOffline, setIsProbingOffline] = useState(false);
+  const [probingBucketIds, setProbingBucketIds] = useState<string[]>([]);
+  const [updatingBucketIds, setUpdatingBucketIds] = useState<string[]>([]);
   const [cleanupNotice, setCleanupNotice] = useState<string | null>(null);
   const [isAddBucketOpen, setIsAddBucketOpen] = useState(false);
   const [hoveredCell, setHoveredCell] = useState<{
@@ -78,19 +84,33 @@ export const SectorMap: React.FC<SectorMapProps> = ({ onBucketAdded }) => {
   const sseRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
 
-  const loadSectorMap = async () => {
+  const loadSectorMap = async (reconcile = false) => {
     sectorAbortRef.current?.abort();
     const controller = new AbortController();
     sectorAbortRef.current = controller;
 
     try {
       setLoading(true);
-      const res = await fetch("/api/admin/sector-map", { signal: controller.signal });
-      const data = await res.json();
-      if (!controller.signal.aborted && mountedRef.current && data.ok) {
+      setLoadError(null);
+      const shouldReconcile = reconcile === true;
+      const url = shouldReconcile ? "/api/admin/sector-map?reconcile=1" : "/api/admin/sector-map";
+      const res = await fetch(url, { cache: "no-store", signal: controller.signal });
+      const data = await res.json().catch(() => null);
+      if (controller.signal.aborted || !mountedRef.current) return;
+      if (res.ok && data?.ok) {
         setBuckets(data.buckets || []);
+        setHasLoaded(true);
+      } else {
+        setLoadError(data?.error || "Failed to load storage buckets");
       }
-    } catch {} finally {
+    } catch (err: unknown) {
+      if ((err as { name?: string } | null)?.name === "AbortError" || controller.signal.aborted) {
+        return;
+      }
+      if (mountedRef.current) {
+        setLoadError("Unable to load storage buckets");
+      }
+    } finally {
       if (sectorAbortRef.current === controller && mountedRef.current) {
         setLoading(false);
       }
@@ -101,31 +121,60 @@ export const SectorMap: React.FC<SectorMapProps> = ({ onBucketAdded }) => {
     mountedRef.current = true;
     loadSectorMap();
 
-    // Listen to live SSE events with 250ms debounce to avoid overlapping sector-map floods
-    const eventSource = new EventSource("/api/events");
-    eventSource.onmessage = (event) => {
-      try {
-        const payload = JSON.parse(event.data);
-        if (["chunk.stored", "chunk.corrupt", "chunk.healed"].includes(payload.type)) {
-          if (sseRefreshTimerRef.current) clearTimeout(sseRefreshTimerRef.current);
-          sseRefreshTimerRef.current = setTimeout(() => {
-            loadSectorMap();
-          }, 250);
+    let eventSource: EventSource | null = null;
+
+    const closeEventSource = () => {
+      if (eventSource) {
+        eventSource.close();
+        eventSource = null;
+      }
+    };
+
+    const connectEventSource = () => {
+      if (!mountedRef.current || eventSource || document.visibilityState === "hidden") {
+        return;
+      }
+      // Listen to live SSE events with 250ms debounce to avoid overlapping sector-map floods
+      eventSource = new EventSource("/api/events");
+      eventSource.onmessage = (event) => {
+        try {
+          const payload = JSON.parse(event.data);
+          if (["chunk.stored", "chunk.corrupt", "chunk.healed"].includes(payload.type)) {
+            if (sseRefreshTimerRef.current) clearTimeout(sseRefreshTimerRef.current);
+            sseRefreshTimerRef.current = setTimeout(() => {
+              loadSectorMap();
+            }, 250);
+          }
+        } catch {}
+      };
+      eventSource.onerror = () => {
+        if (document.visibilityState === "hidden") {
+          closeEventSource();
         }
-      } catch {}
+      };
     };
-    eventSource.onerror = () => {
-      // Allow clean reconnect handling or close if tab hides; EventSource auto-retries gently
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        closeEventSource();
+      } else if (mountedRef.current) {
+        connectEventSource();
+        loadSectorMap();
+      }
     };
+
+    connectEventSource();
+    document.addEventListener("visibilitychange", handleVisibilityChange);
 
     return () => {
       mountedRef.current = false;
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
       sectorAbortRef.current?.abort();
       if (sseRefreshTimerRef.current) {
         clearTimeout(sseRefreshTimerRef.current);
         sseRefreshTimerRef.current = null;
       }
-      eventSource.close();
+      closeEventSource();
     };
   }, []);
 
@@ -242,6 +291,80 @@ export const SectorMap: React.FC<SectorMapProps> = ({ onBucketAdded }) => {
     }
   };
 
+  const handleProbeBucket = async (bucket: BucketSector) => {
+    setProbingBucketIds((prev) => (prev.includes(bucket.id) ? prev : [...prev, bucket.id]));
+    try {
+      const res = await fetch(`/api/admin/buckets/${bucket.id}/probe`, { method: "POST" });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.ok) {
+        setCleanupNotice(
+          `Bucket "${bucket.label}" is online and verified (${data.ms}ms).`
+        );
+        await loadSectorMap(false);
+        onBucketAdded?.();
+      } else {
+        setCleanupNotice(
+          `Connection test failed for "${bucket.label}": ${data?.error || "Unable to write/read probe object — check R2 API token permissions and bucket name."}`
+        );
+      }
+    } catch {
+      setCleanupNotice(`Unable to test bucket "${bucket.label}". Please retry.`);
+    } finally {
+      setProbingBucketIds((prev) => prev.filter((id) => id !== bucket.id));
+    }
+  };
+
+  const handleProbeOfflineBuckets = async () => {
+    const offlineList = buckets.filter((b) => b.status === "offline");
+    if (offlineList.length === 0) return;
+    setIsProbingOffline(true);
+    try {
+      let recovered = 0;
+      await Promise.all(
+        offlineList.map(async (b) => {
+          const res = await fetch(`/api/admin/buckets/${b.id}/probe`, { method: "POST" }).catch(() => null);
+          const data = res ? await res.json().catch(() => null) : null;
+          if (res?.ok && data?.ok) recovered++;
+        })
+      );
+      await loadSectorMap(false);
+      onBucketAdded?.();
+      setCleanupNotice(
+        recovered > 0
+          ? `Restored ${recovered} of ${offlineList.length} offline bucket(s) back to active.`
+          : "None of the offline buckets passed R2 write/read probe. Verify your Cloudflare R2 credentials."
+      );
+    } finally {
+      setIsProbingOffline(false);
+    }
+  };
+
+  const handleSetBucketStatus = async (bucket: BucketSector, status: "active" | "readonly") => {
+    setUpdatingBucketIds((prev) => (prev.includes(bucket.id) ? prev : [...prev, bucket.id]));
+    try {
+      const res = await fetch(`/api/admin/buckets/${bucket.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status }),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.ok) {
+        setCleanupNotice(`Bucket "${bucket.label}" marked as ${status}.`);
+        await loadSectorMap(false);
+        onBucketAdded?.();
+      } else {
+        setCleanupNotice(data?.error || `Failed to update status for "${bucket.label}"`);
+      }
+    } catch {
+      setCleanupNotice(`Failed to update status for "${bucket.label}"`);
+    } finally {
+      setUpdatingBucketIds((prev) => prev.filter((id) => id !== bucket.id));
+    }
+  };
+
+  const isInitialLoading = !hasLoaded && loading;
+  const offlineBucketsCount = buckets.filter((b) => b.status === "offline").length;
+
   // Compute stats
   const totalCapacity = buckets.reduce((acc, b) => acc + b.capacityBytes, 0);
   const totalUsed = buckets.reduce((acc, b) => acc + b.usedBytes, 0);
@@ -277,8 +400,17 @@ export const SectorMap: React.FC<SectorMapProps> = ({ onBucketAdded }) => {
             Add Bucket
           </button>
           <button
+            onClick={() => loadSectorMap(true)}
+            disabled={loading}
+            className="px-3.5 sm:px-4 py-2 bg-slate-100 hover:bg-slate-200 dark:bg-zinc-900 dark:hover:bg-zinc-800 border border-slate-200 dark:border-white/10 rounded-xl text-xs font-semibold text-slate-700 dark:text-zinc-200 inline-flex items-center gap-1.5 sm:gap-2 transition-all hover:scale-105 cursor-pointer disabled:opacity-50"
+            title="Refresh and reconcile cluster usage"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
+            {loading ? "Loading..." : "Refresh"}
+          </button>
+          <button
             onClick={handleScan}
-            disabled={isScanning}
+            disabled={isScanning || isInitialLoading}
             className="px-3.5 sm:px-4 py-2 bg-slate-100 hover:bg-slate-200 dark:bg-zinc-900 dark:hover:bg-zinc-800 border border-slate-200 dark:border-white/10 rounded-xl text-xs font-semibold text-slate-700 dark:text-zinc-200 inline-flex items-center gap-1.5 sm:gap-2 transition-all hover:scale-105 cursor-pointer disabled:opacity-50"
           >
             <Activity className={`w-3.5 h-3.5 text-blue-500 dark:text-blue-400 ${isScanning ? "animate-spin" : ""}`} />
@@ -286,7 +418,7 @@ export const SectorMap: React.FC<SectorMapProps> = ({ onBucketAdded }) => {
           </button>
           <button
             onClick={handleHeal}
-            disabled={isHealing}
+            disabled={isHealing || isInitialLoading}
             className="px-3.5 sm:px-4 py-2 bg-slate-100 hover:bg-slate-200 dark:bg-zinc-900 dark:hover:bg-zinc-800 border border-slate-200 dark:border-white/10 rounded-xl text-xs font-semibold text-slate-700 dark:text-zinc-200 inline-flex items-center gap-1.5 sm:gap-2 transition-all hover:scale-105 cursor-pointer disabled:opacity-50"
           >
             <Wrench className={`w-3.5 h-3.5 ${isHealing ? "animate-spin" : ""}`} />
@@ -294,25 +426,54 @@ export const SectorMap: React.FC<SectorMapProps> = ({ onBucketAdded }) => {
           </button>
           <button
             onClick={handleCleanupUploads}
-            disabled={isCleaningUploads}
+            disabled={isCleaningUploads || isInitialLoading}
             title="Remove abandoned incomplete uploads idle for 5+ minutes (automatic sweep runs after 2 hours)"
             className="px-3.5 sm:px-4 py-2 bg-slate-100 hover:bg-slate-200 dark:bg-zinc-900 dark:hover:bg-zinc-800 border border-slate-200 dark:border-white/10 rounded-xl text-xs font-semibold text-slate-700 dark:text-zinc-200 inline-flex items-center gap-1.5 sm:gap-2 transition-all hover:scale-105 cursor-pointer disabled:opacity-50"
           >
-            <Trash2 className={`w-3.5 h-3.5 text-rose-500 ${isCleaningUploads ? "animate-pulse" : ""}`} />
+            {isCleaningUploads ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-rose-500" />
+            ) : (
+              <Trash2 className="w-3.5 h-3.5 text-rose-500" />
+            )}
             {isCleaningUploads ? "Cleaning..." : "Clean Stale Uploads"}
           </button>
         </div>
       </div>
 
       {cleanupNotice && (
-        <div className="px-4 py-2.5 rounded-2xl bg-slate-100 dark:bg-zinc-900/80 border border-slate-200 dark:border-white/10 text-xs text-slate-700 dark:text-zinc-300 flex items-center justify-between">
+        <div className="px-4 py-2.5 rounded-2xl bg-slate-100 dark:bg-zinc-900/80 border border-slate-200 dark:border-white/10 text-xs text-slate-700 dark:text-zinc-300 flex items-center justify-between gap-3">
           <span>{cleanupNotice}</span>
           <button
             type="button"
             onClick={() => setCleanupNotice(null)}
-            className="text-slate-400 hover:text-slate-700 dark:hover:text-white text-xs cursor-pointer"
+            className="text-slate-400 hover:text-slate-700 dark:hover:text-white text-xs cursor-pointer shrink-0"
           >
             Dismiss
+          </button>
+        </div>
+      )}
+
+      {!isInitialLoading && offlineBucketsCount > 0 && (
+        <div className="p-4 rounded-2xl bg-red-500/10 border border-red-500/25 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start sm:items-center gap-3">
+            <AlertTriangle className="w-5 h-5 text-red-500 shrink-0 mt-0.5 sm:mt-0" />
+            <div>
+              <p className="text-xs font-bold text-slate-900 dark:text-white">
+                {offlineBucketsCount} Bucket{offlineBucketsCount > 1 ? "s" : ""} Currently Offline
+              </p>
+              <p className="text-[11px] text-slate-600 dark:text-zinc-400">
+                Offline buckets are skipped during uploads. Run a connection test to bring healthy buckets back online.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={handleProbeOfflineBuckets}
+            disabled={isProbingOffline}
+            className="px-3.5 py-2 rounded-xl bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-xs font-semibold text-white inline-flex items-center justify-center gap-1.5 shadow-md shadow-red-600/25 cursor-pointer disabled:opacity-50 shrink-0"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isProbingOffline ? "animate-spin" : ""}`} />
+            {isProbingOffline ? "Testing..." : "Test Offline Buckets"}
           </button>
         </div>
       )}
@@ -322,21 +483,27 @@ export const SectorMap: React.FC<SectorMapProps> = ({ onBucketAdded }) => {
         <div className="p-4 rounded-2xl bg-white dark:bg-zinc-950 border border-slate-200 dark:border-white/10 flex items-center justify-between shadow-sm">
           <div>
             <p className="text-[11px] text-slate-500 dark:text-zinc-500 uppercase tracking-wider font-semibold">Total Capacity</p>
-            <p className="text-base font-bold text-slate-900 dark:text-white mt-1">{formatBytes(totalCapacity)}</p>
+            <p className="text-base font-bold text-slate-900 dark:text-white mt-1">
+              {isInitialLoading ? <span className="inline-block w-16 h-5 rounded bg-slate-200 dark:bg-zinc-800 animate-pulse align-middle" /> : formatBytes(totalCapacity)}
+            </p>
           </div>
           <HardDrive className="w-5 h-5 text-slate-400 dark:text-zinc-600" />
         </div>
         <div className="p-4 rounded-2xl bg-white dark:bg-zinc-950 border border-slate-200 dark:border-white/10 flex items-center justify-between shadow-sm">
           <div>
             <p className="text-[11px] text-slate-500 dark:text-zinc-500 uppercase tracking-wider font-semibold">Cluster Space Used</p>
-            <p className="text-base font-bold text-slate-900 dark:text-white mt-1">{formatBytes(totalUsed + totalReserved)}</p>
+            <p className="text-base font-bold text-slate-900 dark:text-white mt-1">
+              {isInitialLoading ? <span className="inline-block w-16 h-5 rounded bg-slate-200 dark:bg-zinc-800 animate-pulse align-middle" /> : formatBytes(totalUsed + totalReserved)}
+            </p>
           </div>
           <Layers className="w-5 h-5 text-slate-400 dark:text-zinc-600" />
         </div>
         <div className="p-4 rounded-2xl bg-white dark:bg-zinc-950 border border-slate-200 dark:border-white/10 flex items-center justify-between shadow-sm">
           <div>
             <p className="text-[11px] text-slate-500 dark:text-zinc-500 uppercase tracking-wider font-semibold">Active Chunks</p>
-            <p className="text-base font-bold text-slate-900 dark:text-white mt-1">{totalOccupiedChunks}</p>
+            <p className="text-base font-bold text-slate-900 dark:text-white mt-1">
+              {isInitialLoading ? <span className="inline-block w-10 h-5 rounded bg-slate-200 dark:bg-zinc-800 animate-pulse align-middle" /> : totalOccupiedChunks}
+            </p>
           </div>
           <ShieldCheck className="w-5 h-5 text-emerald-500" />
         </div>
@@ -344,10 +511,10 @@ export const SectorMap: React.FC<SectorMapProps> = ({ onBucketAdded }) => {
           <div>
             <p className="text-[11px] text-slate-500 dark:text-zinc-500 uppercase tracking-wider font-semibold">Corrupt / Damaged</p>
             <p className={`text-base font-bold mt-1 ${corruptChunksCount > 0 ? "text-red-500" : "text-slate-400 dark:text-zinc-400"}`}>
-              {corruptChunksCount}
+              {isInitialLoading ? <span className="inline-block w-10 h-5 rounded bg-slate-200 dark:bg-zinc-800 animate-pulse align-middle" /> : corruptChunksCount}
             </p>
           </div>
-          {corruptChunksCount > 0 ? (
+          {!isInitialLoading && corruptChunksCount > 0 ? (
             <AlertTriangle className="w-5 h-5 text-red-500 animate-bounce" />
           ) : (
             <ShieldCheck className="w-5 h-5 text-slate-400 dark:text-zinc-600" />
@@ -378,7 +545,34 @@ export const SectorMap: React.FC<SectorMapProps> = ({ onBucketAdded }) => {
       </div>
 
       {/* Bucket Grid Panels */}
-      {buckets.length === 0 ? (
+      {isInitialLoading ? (
+        <div className="p-12 rounded-3xl bg-white dark:bg-zinc-950 border border-slate-200 dark:border-white/10 text-center flex flex-col items-center justify-center space-y-4 shadow-sm">
+          <RefreshCw className="w-7 h-7 animate-spin text-red-500" />
+          <div className="max-w-md space-y-1">
+            <h3 className="text-base font-bold text-slate-900 dark:text-white">Loading Storage Buckets...</h3>
+            <p className="text-xs text-slate-500 dark:text-zinc-400">
+              Fetching live sector allocation and chunk health across your connected buckets.
+            </p>
+          </div>
+        </div>
+      ) : loadError && buckets.length === 0 ? (
+        <div className="p-12 rounded-3xl bg-white dark:bg-zinc-950 border border-red-500/20 text-center flex flex-col items-center justify-center space-y-4 shadow-sm">
+          <div className="p-4 rounded-3xl bg-red-500/10 border border-red-500/20 text-red-500">
+            <AlertTriangle className="w-8 h-8" />
+          </div>
+          <div className="max-w-md space-y-1">
+            <h3 className="text-base font-bold text-slate-900 dark:text-white">Failed to Load Buckets</h3>
+            <p className="text-xs text-slate-500 dark:text-zinc-400">{loadError}</p>
+          </div>
+          <button
+            onClick={() => loadSectorMap(false)}
+            className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-xs font-semibold text-white shadow-lg shadow-red-600/30 flex items-center gap-2 transition-all hover:scale-105 cursor-pointer"
+          >
+            <RefreshCw className="w-4 h-4" />
+            Retry
+          </button>
+        </div>
+      ) : buckets.length === 0 ? (
         <div className="p-12 rounded-3xl bg-white dark:bg-zinc-950 border border-dashed border-slate-300 dark:border-white/10 text-center flex flex-col items-center justify-center space-y-4 shadow-sm">
           <div className="p-4 rounded-3xl bg-red-600/10 border border-red-500/20 text-red-500">
             <HardDrive className="w-8 h-8" />
@@ -406,22 +600,53 @@ export const SectorMap: React.FC<SectorMapProps> = ({ onBucketAdded }) => {
               key={bucket.id}
               className="p-5 rounded-3xl bg-white dark:bg-zinc-950 border border-slate-200 dark:border-white/10 shadow-md dark:shadow-xl flex flex-col space-y-4"
             >
-              <div className="flex items-center justify-between">
-                <div>
-                  <h4 className="text-sm font-semibold text-slate-900 dark:text-white">{bucket.label}</h4>
-                  <p className="text-[11px] text-slate-500 dark:text-zinc-400 font-mono mt-0.5">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <h4 className="text-sm font-semibold text-slate-900 dark:text-white truncate">{bucket.label}</h4>
+                  <p className="text-[11px] text-slate-500 dark:text-zinc-400 font-mono mt-0.5 truncate">
                     {bucket.cloudAccountAlias} • {bucket.label}
                   </p>
                 </div>
-                <span
-                  className={`text-[10px] uppercase tracking-wider font-bold px-2 py-0.5 rounded-full ${
-                    bucket.status === "active"
-                      ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20"
-                      : "bg-red-500/10 text-red-600 dark:text-red-400 border border-red-500/20"
-                  }`}
-                >
-                  {bucket.status}
-                </span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => handleProbeBucket(bucket)}
+                    disabled={probingBucketIds.includes(bucket.id)}
+                    title={bucket.status === "offline" ? "Test connection & reconnect bucket" : "Test R2 bucket read/write connection"}
+                    className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-100 hover:bg-slate-200 dark:bg-zinc-900 dark:hover:bg-zinc-800 border border-slate-200 dark:border-white/10 text-slate-600 dark:text-zinc-300 inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-2.5 h-2.5 ${probingBucketIds.includes(bucket.id) ? "animate-spin" : ""}`} />
+                    {bucket.status === "offline" ? "Reconnect" : "Test"}
+                  </button>
+                  {bucket.status === "readonly" && (
+                    <button
+                      type="button"
+                      onClick={() => handleSetBucketStatus(bucket, "active")}
+                      disabled={updatingBucketIds.includes(bucket.id)}
+                      className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/20 text-emerald-600 dark:text-emerald-400 inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                    >
+                      {updatingBucketIds.includes(bucket.id) ? (
+                        <>
+                          <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                          <span>Updating...</span>
+                        </>
+                      ) : (
+                        <span>Activate</span>
+                      )}
+                    </button>
+                  )}
+                  <span
+                    className={`text-[10px] uppercase tracking-wider font-bold px-2 py-0.5 rounded-full ${
+                      bucket.status === "active"
+                        ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20"
+                        : bucket.status === "readonly"
+                          ? "bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20"
+                          : "bg-red-500/10 text-red-600 dark:text-red-400 border border-red-500/20"
+                    }`}
+                  >
+                    {bucket.status}
+                  </span>
+                </div>
               </div>
 
               {/* Progress bar */}
@@ -520,7 +745,7 @@ export const SectorMap: React.FC<SectorMapProps> = ({ onBucketAdded }) => {
         isOpen={isAddBucketOpen}
         onClose={() => setIsAddBucketOpen(false)}
         onSuccess={() => {
-          loadSectorMap();
+          void loadSectorMap(false);
           onBucketAdded?.();
         }}
       />

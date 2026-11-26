@@ -269,7 +269,8 @@ export const MoveCopyModal: React.FC<MoveCopyModalProps> = ({
           </div>
           <button
             onClick={onClose}
-            className="p-1 rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-white transition-colors cursor-pointer"
+            disabled={submitting}
+            className="p-1 rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-white transition-colors disabled:opacity-50 cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
@@ -316,8 +317,9 @@ export const MoveCopyModal: React.FC<MoveCopyModalProps> = ({
               value={newFolderName}
               onChange={(e) => setNewFolderName(e.target.value)}
               placeholder="Folder name"
+              disabled={createLoading}
               autoFocus
-              className="flex-1 px-3 py-1.5 text-xs bg-white dark:bg-black border border-slate-200 dark:border-white/10 rounded-lg focus:outline-none focus:border-red-500 text-slate-800 dark:text-white"
+              className="flex-1 px-3 py-1.5 text-xs bg-white dark:bg-black border border-slate-200 dark:border-white/10 rounded-lg focus:outline-none focus:border-red-500 text-slate-800 dark:text-white disabled:opacity-60"
             />
             <button
               type="submit"
@@ -325,12 +327,13 @@ export const MoveCopyModal: React.FC<MoveCopyModalProps> = ({
               className="px-3 py-1.5 bg-red-600 hover:bg-red-500 text-white rounded-lg text-xs font-semibold disabled:opacity-50 transition-colors cursor-pointer flex items-center gap-1"
             >
               {createLoading ? <Loader2 className="w-3 h-3 animate-spin" /> : <Check className="w-3 h-3" />}
-              <span>Create</span>
+              <span>{createLoading ? "Creating..." : "Create"}</span>
             </button>
             <button
               type="button"
+              disabled={createLoading}
               onClick={() => setCreatingFolder(false)}
-              className="px-2 py-1.5 text-xs text-slate-500 hover:text-slate-700 dark:text-zinc-400 dark:hover:text-white cursor-pointer"
+              className="px-2 py-1.5 text-xs text-slate-500 hover:text-slate-700 dark:text-zinc-400 dark:hover:text-white disabled:opacity-50 cursor-pointer"
             >
               Cancel
             </button>

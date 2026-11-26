@@ -2,7 +2,7 @@
 
 import React, { useState } from "react";
 import { useParams, useRouter } from "next/navigation";
-import { Eye, EyeOff, KeyRound, CheckCircle2, ArrowRight, ArrowLeft } from "lucide-react";
+import { Eye, EyeOff, KeyRound, CheckCircle2, ArrowRight, ArrowLeft, Loader2 } from "lucide-react";
 
 export default function ResetPasswordPage() {
   const params = useParams();
@@ -110,9 +110,16 @@ export default function ResetPasswordPage() {
             <button
               type="submit"
               disabled={loading}
-              className="w-full py-3 bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white rounded-xl text-xs font-semibold shadow-lg shadow-red-600/30 transition-all hover:scale-[1.02] disabled:opacity-50 cursor-pointer"
+              className="w-full py-3 bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white rounded-xl text-xs font-semibold shadow-lg shadow-red-600/30 transition-all hover:scale-[1.02] disabled:opacity-50 inline-flex items-center justify-center gap-2 cursor-pointer"
             >
-              {loading ? "Updating Password..." : "Update Password"}
+              {loading ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>Updating Password...</span>
+                </>
+              ) : (
+                <span>Update Password</span>
+              )}
             </button>
 
             <button

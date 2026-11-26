@@ -1,5 +1,5 @@
 import crypto from "crypto";
-import { ChunkStore, BucketRef, StoredObjectSummary } from "./ChunkStore";
+import { ChunkStore, BucketRef, StoredObjectSummary, BatchDeleteResult } from "./ChunkStore";
 
 interface MemoryObjectEntry {
   data: Buffer;
@@ -48,6 +48,20 @@ export class MemoryChunkStore implements ChunkStore {
     if (b.size === 0) {
       this.storage.delete(bucket._id);
     }
+  }
+
+  async deleteMany(bucket: BucketRef, keys: string[]): Promise<BatchDeleteResult> {
+    const deleted: string[] = [];
+    const errors: string[] = [];
+    for (const key of Array.from(new Set(keys))) {
+      try {
+        await this.delete(bucket, key);
+        deleted.push(key);
+      } catch {
+        errors.push(key);
+      }
+    }
+    return { deleted, errors };
   }
 
   async list(bucket: BucketRef): Promise<StoredObjectSummary[]> {

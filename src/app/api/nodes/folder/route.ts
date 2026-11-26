@@ -1,10 +1,10 @@
 import { NextRequest } from "next/server";
 import { z } from "zod";
-import { ObjectId } from "mongodb";
+import { requireObjectId } from "@/lib/db";
 import { validateSession } from "@/lib/auth/session";
 import { createFolderNode, isNodeDownloadRestrictedEffective } from "@/lib/nodes/repo";
 import { logAudit } from "@/lib/audit";
-import { okResponse, errorResponse, UnauthorizedError } from "@/lib/http";
+import { okResponse, errorResponse, UnauthorizedError, BadRequestError } from "@/lib/http";
 import { formatDate } from "@/lib/utils";
 
 const createFolderSchema = z.object({
@@ -21,7 +21,7 @@ export async function POST(req: NextRequest) {
     const { name, parentId } = createFolderSchema.parse(body);
 
     const parentObjectId = parentId && parentId !== "null" && parentId !== "root"
-      ? new ObjectId(parentId)
+      ? requireObjectId(parentId, () => new BadRequestError("Invalid parent folder ID"))
       : null;
 
     const folder = await createFolderNode(auth.user._id, name, parentObjectId);

@@ -106,6 +106,7 @@ export default function ShareViewerPage() {
   // Password state
   const [password, setPassword] = useState("");
   const [passwordError, setPasswordError] = useState("");
+  const [isUnlockingPassword, setIsUnlockingPassword] = useState(false);
 
   // OTP state
   const [emailInput, setEmailInput] = useState("");
@@ -113,6 +114,8 @@ export default function ShareViewerPage() {
   const [otpCode, setOtpCode] = useState("");
   const [otpError, setOtpError] = useState("");
   const [otpMsg, setOtpMsg] = useState("");
+  const [isRequestingOtp, setIsRequestingOtp] = useState(false);
+  const [isVerifyingOtp, setIsVerifyingOtp] = useState(false);
 
   // Folder browse state
   const [folderNodes, setFolderNodes] = useState<any[]>([]);
@@ -336,7 +339,9 @@ export default function ShareViewerPage() {
 
   const handlePasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isUnlockingPassword) return;
     setPasswordError("");
+    setIsUnlockingPassword(true);
     try {
       const res = await fetch(`/api/s/${token}/password`, {
         method: "POST",
@@ -351,12 +356,16 @@ export default function ShareViewerPage() {
       }
     } catch {
       setPasswordError("Verification failed");
+    } finally {
+      setIsUnlockingPassword(false);
     }
   };
 
   const handleOtpRequest = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isRequestingOtp) return;
     setOtpError("");
+    setIsRequestingOtp(true);
     try {
       const res = await fetch(`/api/s/${token}/otp/request`, {
         method: "POST",
@@ -372,12 +381,16 @@ export default function ShareViewerPage() {
       }
     } catch {
       setOtpError("Request failed");
+    } finally {
+      setIsRequestingOtp(false);
     }
   };
 
   const handleOtpVerify = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isVerifyingOtp) return;
     setOtpError("");
+    setIsVerifyingOtp(true);
     try {
       const res = await fetch(`/api/s/${token}/otp/verify`, {
         method: "POST",
@@ -392,6 +405,8 @@ export default function ShareViewerPage() {
       }
     } catch {
       setOtpError("Verification failed");
+    } finally {
+      setIsVerifyingOtp(false);
     }
   };
 
@@ -606,16 +621,25 @@ export default function ShareViewerPage() {
                 type="password"
                 placeholder="Enter password"
                 value={password}
+                disabled={isUnlockingPassword}
                 onChange={(e) => setPassword(e.target.value)}
-                className="w-full px-4 py-2.5 bg-slate-50 dark:bg-black border border-slate-200 dark:border-white/10 rounded-xl text-sm text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-zinc-500 focus:outline-none focus:border-red-500 shadow-inner"
+                className="w-full px-4 py-2.5 bg-slate-50 dark:bg-black border border-slate-200 dark:border-white/10 rounded-xl text-sm text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-zinc-500 focus:outline-none focus:border-red-500 shadow-inner disabled:opacity-60"
                 required
               />
               {passwordError && <p className="text-xs text-red-500">{passwordError}</p>}
               <button
                 type="submit"
-                className="w-full py-2.5 bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white rounded-xl text-sm font-semibold transition-colors cursor-pointer shadow-md shadow-red-600/30"
+                disabled={isUnlockingPassword || !password}
+                className="w-full py-2.5 bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white rounded-xl text-sm font-semibold transition-colors cursor-pointer shadow-md shadow-red-600/30 disabled:opacity-60 inline-flex items-center justify-center gap-2"
               >
-                Unlock
+                {isUnlockingPassword ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Unlocking...</span>
+                  </>
+                ) : (
+                  <span>Unlock</span>
+                )}
               </button>
             </form>
           </div>
@@ -651,16 +675,25 @@ export default function ShareViewerPage() {
                   type="email"
                   placeholder="Enter your email"
                   value={emailInput}
+                  disabled={isRequestingOtp}
                   onChange={(e) => setEmailInput(e.target.value)}
-                  className="w-full px-4 py-2.5 bg-slate-50 dark:bg-black border border-slate-200 dark:border-white/10 rounded-xl text-sm text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-zinc-500 focus:outline-none focus:border-red-500 shadow-inner"
+                  className="w-full px-4 py-2.5 bg-slate-50 dark:bg-black border border-slate-200 dark:border-white/10 rounded-xl text-sm text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-zinc-500 focus:outline-none focus:border-red-500 shadow-inner disabled:opacity-60"
                   required
                 />
                 {otpError && <p className="text-xs text-red-500">{otpError}</p>}
                 <button
                   type="submit"
-                  className="w-full py-2.5 bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white rounded-xl text-sm font-semibold transition-colors cursor-pointer shadow-md shadow-red-600/30"
+                  disabled={isRequestingOtp || !emailInput.trim()}
+                  className="w-full py-2.5 bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white rounded-xl text-sm font-semibold transition-colors cursor-pointer shadow-md shadow-red-600/30 disabled:opacity-60 inline-flex items-center justify-center gap-2"
                 >
-                  Send Verification Code
+                  {isRequestingOtp ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Sending Code...</span>
+                    </>
+                  ) : (
+                    <span>Send Verification Code</span>
+                  )}
                 </button>
               </form>
             ) : (
@@ -671,16 +704,25 @@ export default function ShareViewerPage() {
                   maxLength={6}
                   placeholder="6-digit code"
                   value={otpCode}
+                  disabled={isVerifyingOtp}
                   onChange={(e) => setOtpCode(e.target.value)}
-                  className="w-full px-4 py-2.5 bg-slate-50 dark:bg-black border border-slate-200 dark:border-white/10 rounded-xl text-center text-lg font-mono tracking-widest text-slate-900 dark:text-white focus:outline-none focus:border-red-500 shadow-inner"
+                  className="w-full px-4 py-2.5 bg-slate-50 dark:bg-black border border-slate-200 dark:border-white/10 rounded-xl text-center text-lg font-mono tracking-widest text-slate-900 dark:text-white focus:outline-none focus:border-red-500 shadow-inner disabled:opacity-60"
                   required
                 />
                 {otpError && <p className="text-xs text-red-500">{otpError}</p>}
                 <button
                   type="submit"
-                  className="w-full py-2.5 bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white rounded-xl text-sm font-semibold transition-colors cursor-pointer shadow-md shadow-red-600/30"
+                  disabled={isVerifyingOtp || !otpCode.trim()}
+                  className="w-full py-2.5 bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white rounded-xl text-sm font-semibold transition-colors cursor-pointer shadow-md shadow-red-600/30 disabled:opacity-60 inline-flex items-center justify-center gap-2"
                 >
-                  Verify & Open
+                  {isVerifyingOtp ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Verifying...</span>
+                    </>
+                  ) : (
+                    <span>Verify &amp; Open</span>
+                  )}
                 </button>
               </form>
             )}

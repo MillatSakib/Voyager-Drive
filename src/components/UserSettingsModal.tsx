@@ -283,12 +283,13 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({
                   type="text"
                   value={name}
                   onChange={(e) => setName(e.target.value)}
+                  disabled={isSavingName}
                   placeholder="Enter your name"
-                  className="flex-1 px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-black border border-slate-200 dark:border-white/10 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-red-500 shadow-inner"
+                  className="flex-1 px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-black border border-slate-200 dark:border-white/10 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-red-500 shadow-inner disabled:opacity-60"
                 />
                 <button
                   type="submit"
-                  disabled={isSavingName || name.trim() === user.name}
+                  disabled={isSavingName || name.trim() === user.name || !name.trim()}
                   className="px-4 py-2 bg-red-600 hover:bg-red-500 text-white rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 shadow-sm shadow-red-600/30 transition-all disabled:opacity-50 cursor-pointer"
                 >
                   {isSavingName ? (
@@ -298,7 +299,7 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({
                   ) : (
                     <Save className="w-3.5 h-3.5" />
                   )}
-                  <span>{nameSuccess ? "Saved" : "Save"}</span>
+                  <span>{isSavingName ? "Saving..." : nameSuccess ? "Saved" : "Save"}</span>
                 </button>
               </div>
             </div>
@@ -520,20 +521,28 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
+                      disabled={isDisablingTotp}
                       onClick={() => {
                         setIsConfirmingDisable(false);
                         setDisablePassword("");
                       }}
-                      className="px-3 py-1.5 rounded-xl text-xs font-medium bg-slate-100 dark:bg-white/10 text-slate-600 dark:text-zinc-300 hover:bg-slate-200 dark:hover:bg-white/20 cursor-pointer"
+                      className="px-3 py-1.5 rounded-xl text-xs font-medium bg-slate-100 dark:bg-white/10 text-slate-600 dark:text-zinc-300 hover:bg-slate-200 dark:hover:bg-white/20 disabled:opacity-50 cursor-pointer"
                     >
                       Cancel
                     </button>
                     <button
                       type="submit"
                       disabled={isDisablingTotp || !disablePassword}
-                      className="px-3.5 py-1.5 rounded-xl text-xs font-semibold bg-red-600 hover:bg-red-500 text-white disabled:opacity-50 cursor-pointer"
+                      className="px-3.5 py-1.5 rounded-xl text-xs font-semibold bg-red-600 hover:bg-red-500 text-white disabled:opacity-50 inline-flex items-center gap-1.5 cursor-pointer"
                     >
-                      {isDisablingTotp ? "Disabling..." : "Confirm Disable"}
+                      {isDisablingTotp ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          <span>Disabling...</span>
+                        </>
+                      ) : (
+                        <span>Confirm Disable</span>
+                      )}
                     </button>
                   </div>
                 </form>
@@ -580,7 +589,12 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({
                     </button>
                   </div>
 
-                  {enrollData && (
+                  {!enrollData ? (
+                    <div className="py-6 flex items-center justify-center gap-2 text-xs text-slate-500 dark:text-zinc-400">
+                      <Loader2 className="w-4 h-4 animate-spin text-red-500" />
+                      <span>Generating 2FA secret &amp; recovery codes...</span>
+                    </div>
+                  ) : (
                     <div className="space-y-3">
                       <p className="text-[11px] text-slate-600 dark:text-zinc-400 leading-relaxed">
                         Enter this secret key in Google Authenticator, 1Password, or Authy:
@@ -648,9 +662,16 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({
                           <button
                             type="submit"
                             disabled={isVerifyingTotp || verificationCode.length !== 6}
-                            className="px-5 py-2 bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white rounded-xl text-xs font-semibold shadow-md shadow-red-600/30 transition-all disabled:opacity-50 cursor-pointer"
+                            className="px-5 py-2 bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white rounded-xl text-xs font-semibold shadow-md shadow-red-600/30 transition-all disabled:opacity-50 inline-flex items-center gap-1.5 cursor-pointer"
                           >
-                            {isVerifyingTotp ? "Verifying..." : "Verify & Activate"}
+                            {isVerifyingTotp ? (
+                              <>
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                <span>Verifying...</span>
+                              </>
+                            ) : (
+                              <span>Verify &amp; Activate</span>
+                            )}
                           </button>
                         </div>
                       </div>
@@ -710,16 +731,22 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({
               </div>
               <div>
                 <span className="text-xs font-bold text-slate-800 dark:text-slate-200 block">
-                  {stats?.bucketName || "0 Active Buckets"}
+                  {stats ? (stats.bucketName || "0 Active Buckets") : "Loading storage..."}
                 </span>
                 <span className="text-[11px] text-slate-500 dark:text-zinc-400">
-                  {stats ? `${stats.usedFormatted} used of ${stats.totalFormatted}` : "No buckets connected"}
+                  {stats
+                    ? (stats.bucketsCount ?? 0) === 0
+                      ? "No buckets connected"
+                      : (stats.activeBucketsCount ?? stats.bucketsCount ?? 0) === 0
+                        ? "Buckets unavailable for upload — open Sector Map to test & reconnect"
+                        : `${stats.usedFormatted} used of ${stats.totalFormatted}`
+                    : "Checking connected R2 buckets..."}
                 </span>
               </div>
             </div>
             <div className="text-right">
               <span className="text-xs font-bold text-red-500 font-mono">
-                {stats?.percentUsed || 0}% full
+                {stats ? `${stats.percentUsed || 0}% full` : "--"}
               </span>
             </div>
           </div>

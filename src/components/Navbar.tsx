@@ -12,6 +12,7 @@ import {
   Sun,
   Moon,
   User,
+  Loader2,
 } from "lucide-react";
 import { StorageStats } from "@/lib/types";
 
@@ -23,6 +24,7 @@ interface NavbarProps {
   onToggleMobileSidebar?: () => void;
   isSidebarOpen?: boolean;
   onLogout: () => void;
+  isLoggingOut?: boolean;
   isDark: boolean;
   onToggleTheme: (e: React.MouseEvent<HTMLButtonElement>) => void;
   onOpenSettings?: () => void;
@@ -37,6 +39,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   onToggleMobileSidebar,
   isSidebarOpen = true,
   onLogout,
+  isLoggingOut = false,
   isDark,
   onToggleTheme,
   onOpenSettings,
@@ -208,10 +211,11 @@ export const Navbar: React.FC<NavbarProps> = ({
         {/* Logout button */}
         <button
           onClick={onLogout}
-          className="p-2 text-slate-500 dark:text-slate-400 hover:text-red-500 dark:hover:text-red-400 rounded-xl hover:bg-red-500/10 border border-transparent hover:border-red-500/20 transition-all duration-200 hover:scale-105 active:scale-90 cursor-pointer"
-          title="Sign out"
+          disabled={isLoggingOut}
+          className="p-2 text-slate-500 dark:text-slate-400 hover:text-red-500 dark:hover:text-red-400 rounded-xl hover:bg-red-500/10 border border-transparent hover:border-red-500/20 transition-all duration-200 hover:scale-105 active:scale-90 disabled:opacity-50 cursor-pointer"
+          title={isLoggingOut ? "Signing out..." : "Sign out"}
         >
-          <LogOut className="w-4 h-4" />
+          {isLoggingOut ? <Loader2 className="w-4 h-4 animate-spin" /> : <LogOut className="w-4 h-4" />}
         </button>
       </div>
     </header>

@@ -1,5 +1,5 @@
 import { NextRequest } from "next/server";
-import { ObjectId } from "mongodb";
+import { requireObjectId } from "@/lib/db";
 import { validateSession } from "@/lib/auth/session";
 import { authorize } from "@/lib/authz";
 import { getNodeById, trashNode } from "@/lib/nodes/repo";
@@ -18,7 +18,7 @@ export async function POST(
     if (!auth) throw new UnauthorizedError("Not authenticated");
 
     const { id } = await params;
-    const nodeId = new ObjectId(id);
+    const nodeId = requireObjectId(id, () => new NotFoundError("Item not found"));
     const node = await getNodeById(nodeId);
     if (!node) throw new NotFoundError("Item not found");
 

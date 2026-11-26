@@ -15,8 +15,11 @@ export async function PUT(
     if (!auth) throw new UnauthorizedError("Not authenticated");
 
     const { id, index: indexStr } = await params;
-    const index = parseInt(indexStr, 10);
-    if (isNaN(index)) {
+    if (!/^\d+$/.test(indexStr)) {
+      throw new BadRequestError("Invalid chunk index parameter");
+    }
+    const index = Number(indexStr);
+    if (!Number.isSafeInteger(index)) {
       throw new BadRequestError("Invalid chunk index parameter");
     }
 

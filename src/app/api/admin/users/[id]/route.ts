@@ -1,7 +1,6 @@
 import { NextRequest } from "next/server";
 import { z } from "zod";
-import { ObjectId } from "mongodb";
-import { collections } from "@/lib/db";
+import { collections, requireObjectId } from "@/lib/db";
 import { validateSession, revokeAllUserSessions } from "@/lib/auth/session";
 import { authorize } from "@/lib/authz";
 import { abortUpload } from "@/lib/storage/pipeline";
@@ -27,7 +26,7 @@ export async function PATCH(
     );
 
     const { id } = await params;
-    const targetId = new ObjectId(id);
+    const targetId = requireObjectId(id, () => new NotFoundError("User not found"));
 
     const usersCol = await collections.users();
     const targetUser = await usersCol.findOne({ _id: targetId });

@@ -1,10 +1,9 @@
 import { NextRequest } from "next/server";
-import { ObjectId } from "mongodb";
-import { collections } from "@/lib/db";
+import { collections, requireObjectId } from "@/lib/db";
 import { getValidShareByToken, validateShareSession } from "@/lib/shares/repo";
 import { validateSession } from "@/lib/auth/session";
 import { resolveShareChildrenDownloadMap } from "@/lib/nodes/repo";
-import { okResponse, errorResponse, UnauthorizedError } from "@/lib/http";
+import { okResponse, errorResponse, UnauthorizedError, BadRequestError } from "@/lib/http";
 import { formatBytes } from "@/lib/utils";
 
 export async function GET(
@@ -33,7 +32,10 @@ export async function GET(
     // Default target folder is the root shared node
     let currentFolderId = share.nodeId;
     if (parentIdParam && parentIdParam !== "root" && parentIdParam !== share.nodeId.toString()) {
-      currentFolderId = new ObjectId(parentIdParam);
+      currentFolderId = requireObjectId(
+        parentIdParam,
+        () => new BadRequestError("Invalid folder ID")
+      );
     }
 
     const nodesCol = await collections.nodes();

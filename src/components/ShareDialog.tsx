@@ -17,6 +17,7 @@ import {
   History,
   Download,
   ShieldAlert,
+  Loader2,
 } from "lucide-react";
 
 interface ShareItem {
@@ -64,7 +65,12 @@ export const ShareDialog: React.FC<ShareDialogProps> = ({
   const [nodeDownloadRestricted, setNodeDownloadRestricted] = useState(false);
   const [ownNodeDownloadRestricted, setOwnNodeDownloadRestricted] = useState<boolean | null>(null);
   const [isTogglingPolicy, setIsTogglingPolicy] = useState(false);
-  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isLoadingShares, setIsLoadingShares] = useState(false);
+  const [isLoadingActivity, setIsLoadingActivity] = useState(false);
+  const [isCreatingEmailShare, setIsCreatingEmailShare] = useState(false);
+  const [isCreatingPublicShare, setIsCreatingPublicShare] = useState(false);
+  const [revokingShareIds, setRevokingShareIds] = useState<string[]>([]);
+  const [togglingShareIds, setTogglingShareIds] = useState<string[]>([]);
   const [errorMsg, setErrorMsg] = useState("");
 
   const loadNodePolicy = async (signal?: AbortSignal) => {
@@ -113,6 +119,7 @@ export const ShareDialog: React.FC<ShareDialogProps> = ({
   };
 
   const loadShares = async (signal?: AbortSignal) => {
+    setIsLoadingShares(true);
     try {
       const res = await fetch(`/api/nodes/${nodeId}/shares`, { signal });
       const data = await res.json();
@@ -129,17 +136,26 @@ export const ShareDialog: React.FC<ShareDialogProps> = ({
           setPublicShareUrl("");
         }
       }
-    } catch {}
+    } catch {} finally {
+      if (!signal?.aborted) {
+        setIsLoadingShares(false);
+      }
+    }
   };
 
   const loadActivity = async (signal?: AbortSignal) => {
+    setIsLoadingActivity(true);
     try {
       const res = await fetch(`/api/nodes/${nodeId}/activity`, { signal });
       const data = await res.json();
       if (!signal?.aborted && data.ok) {
         setActivities(data.activity || []);
       }
-    } catch {}
+    } catch {} finally {
+      if (!signal?.aborted) {
+        setIsLoadingActivity(false);
+      }
+    }
   };
 
   useEffect(() => {
@@ -156,9 +172,9 @@ export const ShareDialog: React.FC<ShareDialogProps> = ({
 
   const handleCreateEmailShare = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!emailInput.trim()) return;
+    if (!emailInput.trim() || isCreatingEmailShare) return;
 
-    setIsSubmitting(true);
+    setIsCreatingEmailShare(true);
     setErrorMsg("");
     try {
       const res = await fetch(`/api/nodes/${nodeId}/shares`, {
@@ -176,19 +192,20 @@ export const ShareDialog: React.FC<ShareDialogProps> = ({
       if (data.ok) {
         setEmailInput("");
         setMessageInput("");
-        loadShares();
+        await loadShares();
       } else {
         setErrorMsg(data.error || "Failed to add email share");
       }
     } catch {
       setErrorMsg("Failed to add share");
     } finally {
-      setIsSubmitting(false);
+      setIsCreatingEmailShare(false);
     }
   };
 
   const handleCreatePublicShare = async () => {
-    setIsSubmitting(true);
+    if (isCreatingPublicShare) return;
+    setIsCreatingPublicShare(true);
     setErrorMsg("");
     try {
       const res = await fetch(`/api/nodes/${nodeId}/shares`, {
@@ -204,18 +221,21 @@ export const ShareDialog: React.FC<ShareDialogProps> = ({
       const data = await res.json();
       if (data.ok) {
         setPublicShareUrl(data.share.shareUrl);
-        loadShares();
+        await loadShares();
       } else {
         setErrorMsg(data.error || "Failed to create public link");
       }
     } catch {
       setErrorMsg("Failed to create public link");
     } finally {
-      setIsSubmitting(false);
+      setIsCreatingPublicShare(false);
     }
   };
 
   const handleToggleShareDownload = async (shareId: string, currentVal: boolean) => {
+    if (togglingShareIds.includes(shareId)) return;
+    setTogglingShareIds((prev) => [...prev, shareId]);
+    setErrorMsg("");
     try {
       const nextVal = !currentVal;
       const res = await fetch(`/api/shares/${shareId}`, {
@@ -233,14 +253,28 @@ export const ShareDialog: React.FC<ShareDialogProps> = ({
       }
     } catch {
       setErrorMsg("Failed to update download permission");
+    } finally {
+      setTogglingShareIds((prev) => prev.filter((id) => id !== shareId));
     }
   };
 
   const handleRevokeShare = async (shareId: string) => {
+    if (revokingShareIds.includes(shareId)) return;
+    setRevokingShareIds((prev) => [...prev, shareId]);
+    setErrorMsg("");
     try {
-      await fetch(`/api/shares/${shareId}`, { method: "DELETE" });
-      loadShares();
-    } catch {}
+      const res = await fetch(`/api/shares/${shareId}`, { method: "DELETE" });
+      if (!res.ok) {
+        const data = await res.json().catch(() => null);
+        setErrorMsg(data?.error || "Failed to revoke access");
+        return;
+      }
+      await loadShares();
+    } catch {
+      setErrorMsg("Failed to revoke access");
+    } finally {
+      setRevokingShareIds((prev) => prev.filter((id) => id !== shareId));
+    }
   };
 
   const copyToClipboard = (text: string) => {
@@ -339,7 +373,12 @@ export const ShareDialog: React.FC<ShareDialogProps> = ({
                     : "Click to restrict downloading"
                 }
               >
-                {nodeDownloadRestricted ? (
+                {isTogglingPolicy ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>Updating...</span>
+                  </>
+                ) : nodeDownloadRestricted ? (
                   <>
                     <ShieldAlert className="w-3.5 h-3.5" />
                     <span>Download restricted</span>
@@ -361,24 +400,35 @@ export const ShareDialog: React.FC<ShareDialogProps> = ({
                   type="email"
                   value={emailInput}
                   onChange={(e) => setEmailInput(e.target.value)}
+                  disabled={isCreatingEmailShare}
                   placeholder="recipient@example.com"
-                  className="flex-1 px-3.5 py-2 bg-slate-50 dark:bg-black/50 border border-slate-200 dark:border-white/10 rounded-xl text-xs text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-zinc-500 focus:outline-none focus:border-red-500 shadow-inner"
+                  className="flex-1 px-3.5 py-2 bg-slate-50 dark:bg-black/50 border border-slate-200 dark:border-white/10 rounded-xl text-xs text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-zinc-500 focus:outline-none focus:border-red-500 shadow-inner disabled:opacity-60"
                 />
                 <select
                   value={roleInput}
                   onChange={(e) => setRoleInput(e.target.value as any)}
-                  className="px-3 py-2 bg-slate-50 dark:bg-black/50 border border-slate-200 dark:border-white/10 rounded-xl text-xs text-slate-800 dark:text-white focus:outline-none shadow-inner"
+                  disabled={isCreatingEmailShare}
+                  className="px-3 py-2 bg-slate-50 dark:bg-black/50 border border-slate-200 dark:border-white/10 rounded-xl text-xs text-slate-800 dark:text-white focus:outline-none shadow-inner disabled:opacity-60"
                 >
                   <option value="viewer">Viewer</option>
                   <option value="editor">Editor</option>
                 </select>
                 <button
                   type="submit"
-                  disabled={isSubmitting || !emailInput}
-                  className="px-4 py-2 bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 disabled:opacity-50 text-white rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer shadow-md shadow-red-600/25"
+                  disabled={isCreatingEmailShare || !emailInput.trim()}
+                  className="px-4 py-2 bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 disabled:opacity-50 text-white rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer shadow-md shadow-red-600/25 shrink-0"
                 >
-                  <Send className="w-3 h-3" />
-                  Invite
+                  {isCreatingEmailShare ? (
+                    <>
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                      <span>Sending...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Send className="w-3 h-3" />
+                      <span>Invite</span>
+                    </>
+                  )}
                 </button>
               </div>
               <div className="flex items-center gap-2 pt-1">
@@ -430,15 +480,21 @@ export const ShareDialog: React.FC<ShareDialogProps> = ({
                       <div className="flex items-center gap-2">
                         <button
                           type="button"
+                          disabled={togglingShareIds.includes(s.id) || revokingShareIds.includes(s.id)}
                           onClick={() => handleToggleShareDownload(s.id, s.allowDownload)}
-                          className={`inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-1 rounded-lg border transition-colors cursor-pointer ${
+                          className={`inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-1 rounded-lg border transition-colors cursor-pointer disabled:opacity-50 ${
                             s.allowDownload
                               ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/20 hover:bg-emerald-500/20"
                               : "bg-red-500/10 text-red-600 dark:text-red-400 border-red-500/20 hover:bg-red-500/20"
                           }`}
                           title={s.allowDownload ? "Click to restrict download" : "Click to allow download"}
                         >
-                          {s.allowDownload ? (
+                          {togglingShareIds.includes(s.id) ? (
+                            <>
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                              <span>Updating...</span>
+                            </>
+                          ) : s.allowDownload ? (
                             <>
                               <Download className="w-3 h-3" />
                               <span>Can download</span>
@@ -451,11 +507,17 @@ export const ShareDialog: React.FC<ShareDialogProps> = ({
                           )}
                         </button>
                         <button
+                          type="button"
+                          disabled={revokingShareIds.includes(s.id)}
                           onClick={() => handleRevokeShare(s.id)}
-                          className="p-1.5 text-slate-400 hover:text-red-500 rounded-lg hover:bg-slate-100 dark:hover:bg-white/5 transition-colors cursor-pointer"
+                          className="p-1.5 text-slate-400 hover:text-red-500 rounded-lg hover:bg-slate-100 dark:hover:bg-white/5 transition-colors cursor-pointer disabled:opacity-50"
                           title="Remove access"
                         >
-                          <Trash2 className="w-4 h-4" />
+                          {revokingShareIds.includes(s.id) ? (
+                            <Loader2 className="w-4 h-4 animate-spin text-red-500" />
+                          ) : (
+                            <Trash2 className="w-4 h-4" />
+                          )}
                         </button>
                       </div>
                     </div>
@@ -467,7 +529,14 @@ export const ShareDialog: React.FC<ShareDialogProps> = ({
             <div className="space-y-2 pt-2 border-t border-slate-200 dark:border-white/10">
               <h4 className="text-xs font-semibold text-slate-600 dark:text-zinc-400 uppercase tracking-wider">General access</h4>
               <div className="p-4 rounded-2xl border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-black/40 space-y-3 shadow-inner">
-                <div className="flex items-center justify-between">
+                {isLoadingShares && shares.length === 0 ? (
+                  <div className="py-4 flex items-center justify-center gap-2 text-xs text-slate-500 dark:text-zinc-400">
+                    <Loader2 className="w-4 h-4 animate-spin text-red-500" />
+                    <span>Loading share settings...</span>
+                  </div>
+                ) : (
+                  <>
+                <div className="flex items-center justify-between gap-3">
                   <div className="flex items-center gap-3">
                     <div className="p-2 rounded-xl bg-slate-200/80 dark:bg-white/5 text-slate-600 dark:text-zinc-400">
                       <Link2 className="w-4 h-4" />
@@ -485,21 +554,38 @@ export const ShareDialog: React.FC<ShareDialogProps> = ({
                   </div>
 
                   {!publicShare ? (
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 shrink-0">
                       <button
+                        type="button"
                         onClick={handleCreatePublicShare}
-                        disabled={isSubmitting}
-                        className="px-3.5 py-1.5 bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white rounded-xl text-xs font-semibold transition-colors cursor-pointer shadow-md shadow-red-600/20"
+                        disabled={isCreatingPublicShare}
+                        className="px-3.5 py-1.5 bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white rounded-xl text-xs font-semibold transition-colors cursor-pointer shadow-md shadow-red-600/20 inline-flex items-center gap-1.5 disabled:opacity-60"
                       >
-                        Create Link
+                        {isCreatingPublicShare ? (
+                          <>
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            <span>Creating...</span>
+                          </>
+                        ) : (
+                          <span>Create Link</span>
+                        )}
                       </button>
                     </div>
                   ) : (
                     <button
+                      type="button"
+                      disabled={revokingShareIds.includes(publicShare.id)}
                       onClick={() => handleRevokeShare(publicShare.id)}
-                      className="text-xs text-red-600 dark:text-red-400 hover:underline font-semibold cursor-pointer"
+                      className="text-xs text-red-600 dark:text-red-400 hover:underline font-semibold cursor-pointer inline-flex items-center gap-1.5 disabled:opacity-50 shrink-0"
                     >
-                      Disable Link
+                      {revokingShareIds.includes(publicShare.id) ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          <span>Disabling...</span>
+                        </>
+                      ) : (
+                        <span>Disable Link</span>
+                      )}
                     </button>
                   )}
                 </div>
@@ -510,8 +596,9 @@ export const ShareDialog: React.FC<ShareDialogProps> = ({
                       type="checkbox"
                       id="pubAllowDl"
                       checked={publicAllowDownload}
+                      disabled={isCreatingPublicShare}
                       onChange={(e) => setPublicAllowDownload(e.target.checked)}
-                      className="rounded border-slate-300 dark:border-zinc-700 text-red-600 focus:ring-0 cursor-pointer"
+                      className="rounded border-slate-300 dark:border-zinc-700 text-red-600 focus:ring-0 cursor-pointer disabled:opacity-50"
                     />
                     <label htmlFor="pubAllowDl" className="text-xs text-slate-600 dark:text-zinc-400 cursor-pointer">
                       Allow downloading file via public link
@@ -534,6 +621,7 @@ export const ShareDialog: React.FC<ShareDialogProps> = ({
                         className="flex-1 px-3 py-1.5 bg-white dark:bg-zinc-900 border border-slate-200 dark:border-white/10 rounded-xl text-xs text-slate-800 dark:text-zinc-300 font-mono shadow-inner select-all"
                       />
                       <button
+                        type="button"
                         onClick={() => {
                           const urlToCopy =
                             publicShareUrl ||
@@ -555,15 +643,24 @@ export const ShareDialog: React.FC<ShareDialogProps> = ({
                       <span className="text-slate-600 dark:text-zinc-400 font-medium">Link download access:</span>
                       <button
                         type="button"
+                        disabled={
+                          togglingShareIds.includes(publicShare.id) ||
+                          revokingShareIds.includes(publicShare.id)
+                        }
                         onClick={() => handleToggleShareDownload(publicShare.id, publicShare.allowDownload)}
-                        className={`inline-flex items-center gap-1.5 text-[11px] font-semibold px-2.5 py-1 rounded-lg border transition-colors cursor-pointer ${
+                        className={`inline-flex items-center gap-1.5 text-[11px] font-semibold px-2.5 py-1 rounded-lg border transition-colors cursor-pointer disabled:opacity-50 ${
                           publicShare.allowDownload
                             ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/20 hover:bg-emerald-500/20"
                             : "bg-red-500/10 text-red-600 dark:text-red-400 border-red-500/20 hover:bg-red-500/20"
                         }`}
                         title={publicShare.allowDownload ? "Click to restrict download" : "Click to allow download"}
                       >
-                        {publicShare.allowDownload ? (
+                        {togglingShareIds.includes(publicShare.id) ? (
+                          <>
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                            <span>Updating...</span>
+                          </>
+                        ) : publicShare.allowDownload ? (
                           <>
                             <Download className="w-3 h-3" />
                             <span>Can download</span>
@@ -578,6 +675,8 @@ export const ShareDialog: React.FC<ShareDialogProps> = ({
                     </div>
                   </>
                 )}
+                  </>
+                )}
               </div>
             </div>
           </div>
@@ -586,7 +685,12 @@ export const ShareDialog: React.FC<ShareDialogProps> = ({
         {/* Tab 2: Activity */}
         {activeTab === "activity" && (
           <div className="p-6 overflow-y-auto max-h-[60vh] space-y-3">
-            {activities.length === 0 ? (
+            {isLoadingActivity && activities.length === 0 ? (
+              <div className="py-8 flex items-center justify-center gap-2 text-xs text-slate-500 dark:text-zinc-400">
+                <Loader2 className="w-4 h-4 animate-spin text-red-500" />
+                <span>Loading activity...</span>
+              </div>
+            ) : activities.length === 0 ? (
               <p className="text-xs text-slate-500 dark:text-zinc-500 text-center py-8">No recent activity recorded.</p>
             ) : (
               <div className="divide-y divide-slate-100 dark:divide-white/5 border border-slate-200 dark:border-white/10 rounded-2xl bg-slate-50 dark:bg-black/40 overflow-hidden shadow-inner">

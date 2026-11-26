@@ -11,10 +11,13 @@ export const dynamic = "force-dynamic";
 
 export async function GET(req: NextRequest) {
   try {
-    const auth = await validateSession(req);
+    const auth = await validateSession(req, { touchMinIntervalMs: 30_000 });
     if (!auth) throw new UnauthorizedError("Not authenticated");
 
-    await reconcileClusterStorage();
+    const url = new URL(req.url);
+    if (url.searchParams.get("reconcile") === "1") {
+      await reconcileClusterStorage();
+    }
 
     const bucketsCol = await collections.buckets();
     const isSystemAdmin = auth.user.role === "admin" || auth.user.role === "owner";

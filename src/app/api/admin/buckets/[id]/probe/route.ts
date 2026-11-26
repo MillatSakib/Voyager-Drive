@@ -1,6 +1,5 @@
 import { NextRequest } from "next/server";
-import { ObjectId } from "mongodb";
-import { collections } from "@/lib/db";
+import { collections, requireObjectId } from "@/lib/db";
 import { validateSession } from "@/lib/auth/session";
 import { authorize } from "@/lib/authz";
 import { getChunkStore } from "@/lib/storage";
@@ -15,7 +14,7 @@ export async function POST(
     if (!auth) throw new UnauthorizedError("Not authenticated");
 
     const { id } = await params;
-    const bucketId = new ObjectId(id);
+    const bucketId = requireObjectId(id, () => new NotFoundError("Bucket not found"));
 
     const bucketsCol = await collections.buckets();
     const bucket = await bucketsCol.findOne({ _id: bucketId });

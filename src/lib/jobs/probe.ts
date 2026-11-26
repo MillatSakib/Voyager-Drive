@@ -5,6 +5,7 @@ import { logAudit } from "../audit";
 
 const PROBE_LOCK_ID = "bucket_probe_job";
 const PROBE_LOCK_MS = 90_000;
+const OFFLINE_FAILURE_THRESHOLD = 3;
 
 export async function runBucketProbeJob(): Promise<{ total: number; healthy: number; offline: number }> {
   const jobLocksCol = await collections.jobLocks();
@@ -35,14 +36,17 @@ export async function runBucketProbeJob(): Promise<{ total: number; healthy: num
     let offline = 0;
 
     for (const bucket of buckets) {
-      const probeRes = await store.probe({
-        _id: bucket._id.toString(),
-        cloudAccountId: bucket.cloudAccountId,
-        cloudAccountAlias: bucket.cloudAccountAlias,
-        bucketName: bucket.bucketName,
-        endpoint: bucket.endpoint,
-        credsEnc: bucket.credsEnc,
-      });
+      const probeRes = await store.probe(
+        {
+          _id: bucket._id.toString(),
+          cloudAccountId: bucket.cloudAccountId,
+          cloudAccountAlias: bucket.cloudAccountAlias,
+          bucketName: bucket.bucketName,
+          endpoint: bucket.endpoint,
+          credsEnc: bucket.credsEnc,
+        },
+        { timeoutMs: 8_000 }
+      );
 
       const update: Record<string, unknown> = {
         lastProbeAt: new Date(),
@@ -52,6 +56,7 @@ export async function runBucketProbeJob(): Promise<{ total: number; healthy: num
 
       if (probeRes.ok) {
         healthy++;
+        update.consecutiveProbeFailures = 0;
         if (bucket.status === "offline") {
           update.status = "active";
           await logAudit({
@@ -62,14 +67,22 @@ export async function runBucketProbeJob(): Promise<{ total: number; healthy: num
           });
         }
       } else {
-        offline++;
-        if (bucket.status === "active") {
+        const failures = (bucket.consecutiveProbeFailures || 0) + 1;
+        update.consecutiveProbeFailures = failures;
+        if (bucket.status === "offline") {
+          offline++;
+        } else if (bucket.status === "active" && failures >= OFFLINE_FAILURE_THRESHOLD) {
+          offline++;
           update.status = "offline";
           await logAudit({
             actor: { type: "system" },
             action: "bucket_marked_offline",
             outcome: "error",
-            meta: { bucketId: bucket._id.toString(), bucketName: bucket.bucketName },
+            meta: {
+              bucketId: bucket._id.toString(),
+              bucketName: bucket.bucketName,
+              consecutiveFailures: failures,
+            },
           });
         }
       }

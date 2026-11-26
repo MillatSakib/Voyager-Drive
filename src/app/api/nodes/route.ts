@@ -1,16 +1,21 @@
 import { NextRequest } from "next/server";
 import { ObjectId } from "mongodb";
-import { validateSession } from "@/lib/auth/session";
+import {
+  validateSession,
+  getSessionTokenFromRequest,
+  attachSessionCookie,
+} from "@/lib/auth/session";
 import {
   listNodes,
   listSharedWithMe,
+  listUserBucketsFormatted,
   resolveEffectiveDownloadRestrictedMap,
-  resolveShareChildrenDownloadMap,
 } from "@/lib/nodes/repo";
 import { okResponse, errorResponse, UnauthorizedError, BadRequestError } from "@/lib/http";
 import { formatBytes, formatDate } from "@/lib/utils";
 import { collections, NodeDoc } from "@/lib/db";
 import { scheduleStaleUploadSweep } from "@/lib/jobs/cleanup";
+import { env } from "@/lib/env";
 
 export const maxDuration = 60;
 export const dynamic = "force-dynamic";
@@ -23,50 +28,43 @@ async function formatSharedNodes(
     sharedItems.map((s) => s.node)
   );
 
-  return Promise.all(
-    sharedItems.map(
-      async ({ node: n, shareId, sharedAt, sharedBy, sharedRole, allowDownload }) => {
-        const effInfo = effectiveRestrictedMap.get(n._id.toString());
-        const shareAllowedMap = await resolveShareChildrenDownloadMap([n], {
-          nodeId: n._id,
-          allowDownload,
-        });
-        const shareState = shareAllowedMap.get(n._id.toString());
-        const finalAllowDownload = shareState ? shareState.allowed : allowDownload;
-        const finalRestricted = (effInfo?.effective ?? false) || !finalAllowDownload;
+  return sharedItems.map(
+    ({ node: n, shareId, sharedAt, sharedBy, sharedRole, allowDownload }) => {
+      const effInfo = effectiveRestrictedMap.get(n._id.toString());
+      const finalAllowDownload = !effInfo?.effective && allowDownload !== false;
+      const finalRestricted = !finalAllowDownload;
 
-        return {
-          id: n._id.toString(),
-          name: n.name,
-          type: n.type,
-          size: n.size,
-          sizeFormatted: n.type === "folder" ? "" : formatBytes(n.size),
-          mime: n.mime,
-          category: n.category,
-          parentId: n.parentId ? n.parentId.toString() : null,
-          ancestors: n.ancestors.map((a) => a.toString()),
-          status: n.status,
-          health: n.health,
-          protection: n.protection,
-          isStarred: starSet.has(n._id.toString()),
-          updatedAt: n.updatedAt,
-          updatedAtFormatted: formatDate(n.updatedAt),
-          createdAt: n.createdAt,
-          lastAccessedAt: n.lastAccessedAt,
-          sharedAt: sharedAt.toISOString(),
-          sharedAtFormatted: formatDate(sharedAt),
-          sharedBy,
-          sharedRole,
-          allowDownload: finalAllowDownload,
-          downloadRestricted: finalRestricted,
-          downloadRestrictedInherited: Boolean(effInfo?.inherited),
-          ownDownloadRestricted:
-            typeof n.downloadRestricted === "boolean" ? n.downloadRestricted : null,
-          shareId,
-          isSharedWithMe: true,
-        };
-      }
-    )
+      return {
+        id: n._id.toString(),
+        name: n.name,
+        type: n.type,
+        size: n.size,
+        sizeFormatted: n.type === "folder" ? "" : formatBytes(n.size),
+        mime: n.mime,
+        category: n.category,
+        parentId: n.parentId ? n.parentId.toString() : null,
+        ancestors: n.ancestors.map((a) => a.toString()),
+        status: n.status,
+        health: n.health,
+        protection: n.protection,
+        isStarred: starSet.has(n._id.toString()),
+        updatedAt: n.updatedAt,
+        updatedAtFormatted: formatDate(n.updatedAt),
+        createdAt: n.createdAt,
+        lastAccessedAt: n.lastAccessedAt,
+        sharedAt: sharedAt.toISOString(),
+        sharedAtFormatted: formatDate(sharedAt),
+        sharedBy,
+        sharedRole,
+        allowDownload: finalAllowDownload,
+        downloadRestricted: finalRestricted,
+        downloadRestrictedInherited: Boolean(effInfo?.inherited),
+        ownDownloadRestricted:
+          typeof n.downloadRestricted === "boolean" ? n.downloadRestricted : null,
+        shareId,
+        isSharedWithMe: true,
+      };
+    }
   );
 }
 
@@ -105,13 +103,16 @@ function formatOwnedNode(
 
 export async function GET(req: NextRequest) {
   try {
-    const auth = await validateSession(req);
+    const url = new URL(req.url);
+    const snapshot = url.searchParams.get("snapshot") === "1";
+    const bootstrap = snapshot && url.searchParams.get("bootstrap") === "1";
+
+    // Single-roundtrip bootstrap keeps session alive immediately; normal reads debounce session DB writes
+    const auth = await validateSession(req, bootstrap ? undefined : { touchMinIntervalMs: 30_000 });
     if (!auth) throw new UnauthorizedError("Not authenticated");
 
     scheduleStaleUploadSweep();
 
-    const url = new URL(req.url);
-    const snapshot = url.searchParams.get("snapshot") === "1";
     const parentIdParam = url.searchParams.get("parentId");
     const view = (url.searchParams.get("view") || "drive") as any;
     const q = url.searchParams.get("q") || undefined;
@@ -123,13 +124,22 @@ export async function GET(req: NextRequest) {
       const nodesCol = await collections.nodes();
       const starsCol = await collections.stars();
 
-      const [allUserNodes, userStars, sharedItems] = await Promise.all([
+      const [allUserNodes, userStars, sharedItems, buckets] = await Promise.all([
         nodesCol
           .find({ ownerId: auth.user._id, status: { $in: ["ready", "trashed"] } })
           .sort({ type: -1, nameLower: 1 })
+          .project<NodeDoc>({
+            crypto: 0,
+            digest: 0,
+            cleanupClaimId: 0,
+            cleanupLeaseUntil: 0,
+            cleanupRetryCount: 0,
+            nameLower: 0,
+          })
           .toArray(),
-        starsCol.find({ userId: auth.user._id }).toArray(),
+        starsCol.find({ userId: auth.user._id }).project<{ nodeId: ObjectId }>({ nodeId: 1 }).toArray(),
         listSharedWithMe(auth.user.email, auth.user._id),
+        bootstrap ? listUserBucketsFormatted(auth.user._id, auth.user.role, false) : Promise.resolve(undefined),
       ]);
 
       const starSet = new Set(userStars.map((s) => s.nodeId.toString()));
@@ -144,7 +154,9 @@ export async function GET(req: NextRequest) {
       let allCount = 0;
       let trashCount = 0;
       let readyStarCount = 0;
+      const ownedIdSet = new Set<string>();
       for (const n of allUserNodes) {
+        ownedIdSet.add(n._id.toString());
         if (n.status === "trashed") {
           trashCount++;
         } else if (n.status === "ready") {
@@ -155,11 +167,49 @@ export async function GET(req: NextRequest) {
           }
         }
       }
+      for (const s of sharedItems) {
+        const sId = s.node._id.toString();
+        if (starSet.has(sId) && !ownedIdSet.has(sId)) {
+          readyStarCount++;
+        }
+      }
       counts["all"] = allCount;
       counts["media"] = (counts["video"] || 0) + (counts["audio"] || 0);
       counts["starred"] = readyStarCount;
       counts["trash"] = trashCount;
       counts["shared"] = sharedItems.length;
+
+      if (bootstrap) {
+        const remainingSessionSeconds = Math.max(
+          0,
+          Math.round((auth.session.expiresAt.getTime() - Date.now()) / 1000)
+        );
+        const res = okResponse(
+          {
+            user: {
+              id: auth.user._id.toString(),
+              email: auth.user.email,
+              name: auth.user.name,
+              role: auth.user.role,
+              totpEnabled: Boolean(auth.user.totp),
+              preferences: auth.user.preferences || { volume: 1, isMuted: false, textWrap: true },
+            },
+            remainingSessionSeconds,
+            sessionIdleMinutes: env.SESSION_IDLE_MINUTES,
+            nodes: formattedNodes,
+            sharedNodes: formattedSharedNodes,
+            counts,
+            buckets: buckets || [],
+          },
+          200,
+          { "Cache-Control": "no-store" }
+        );
+        const token = await getSessionTokenFromRequest(req);
+        if (token) {
+          attachSessionCookie(res, token);
+        }
+        return res;
+      }
 
       return okResponse({
         nodes: formattedNodes,
@@ -181,17 +231,26 @@ export async function GET(req: NextRequest) {
       sharedItemsList: Awaited<ReturnType<typeof listSharedWithMe>>
     ) => {
       const nodesColRef = await collections.nodes();
-      const starredOwnedIds = Array.from(starIdSet).map((s) => new ObjectId(s));
-      const readyOwnedStars =
+      const starredOwnedIds = Array.from(starIdSet)
+        .filter((s) => ObjectId.isValid(s))
+        .map((s) => new ObjectId(s));
+      const readyOwnedDocs =
         starredOwnedIds.length > 0
-          ? await nodesColRef.countDocuments({
-              _id: { $in: starredOwnedIds },
-              ownerId: auth.user._id,
-              status: "ready",
-            })
-          : 0;
-      const readySharedStars = sharedItemsList.filter((s) => starIdSet.has(s.node._id.toString())).length;
-      return readyOwnedStars + readySharedStars;
+          ? await nodesColRef
+              .find({
+                _id: { $in: starredOwnedIds },
+                ownerId: auth.user._id,
+                status: "ready",
+              })
+              .project({ _id: 1 })
+              .toArray()
+          : [];
+      const readyOwnedSet = new Set(readyOwnedDocs.map((d) => d._id.toString()));
+      const readySharedStars = sharedItemsList.filter((s) => {
+        const sid = s.node._id.toString();
+        return starIdSet.has(sid) && !readyOwnedSet.has(sid);
+      }).length;
+      return readyOwnedSet.size + readySharedStars;
     };
 
     if (view === "shared" || category === "shared") {
@@ -199,7 +258,7 @@ export async function GET(req: NextRequest) {
       const starsCol = await collections.stars();
       const userStars = await starsCol.find({ userId: auth.user._id }).toArray();
       const starSet = new Set(userStars.map((s) => s.nodeId.toString()));
-      const formatted = await formatSharedNodes(sharedItems, starSet);
+      const formatted = formatSharedNodes(sharedItems, starSet);
 
       // Aggregate category counts for the user across all ready files
       const nodesCol = await collections.nodes();

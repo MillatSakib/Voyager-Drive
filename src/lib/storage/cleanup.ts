@@ -2,7 +2,25 @@ import { ObjectId } from "mongodb";
 import { BucketDoc, ChunkDoc, collections } from "../db";
 import { getChunkStore } from "./index";
 import { BucketRef } from "./ChunkStore";
-import { freeCommittedChunkStorage } from "./allocator";
+import { freeCommittedChunkStorage, freeCommittedChunkStorageBatch } from "./allocator";
+
+async function runWithConcurrency<T>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T) => Promise<void>
+): Promise<void> {
+  if (items.length === 0) return;
+  let nextIdx = 0;
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIdx < items.length) {
+        const idx = nextIdx++;
+        await worker(items[idx]);
+      }
+    })
+  );
+}
 
 export function toBucketRef(bucket: BucketDoc): BucketRef {
   return {
@@ -190,23 +208,251 @@ export async function reconcilePhysicalStorage(options: {
       }
     }
 
-    let bucketDeletes = 0;
+    const keysToDelete: string[] = [];
     for (const obj of listed) {
       scanned++;
-      if (bucketDeletes >= maxDelete) break;
+      if (keysToDelete.length >= maxDelete) break;
       if (obj.key.startsWith("_probe_")) continue;
       if (knownKeys.has(obj.key)) continue;
       if (obj.lastModified.getTime() > cutoff) continue;
+      keysToDelete.push(obj.key);
+    }
 
-      try {
-        await store.delete(toBucketRef(bucket), obj.key);
-        deleted++;
-        bucketDeletes++;
-      } catch {}
+    if (keysToDelete.length > 0) {
+      const bucketRef = toBucketRef(bucket);
+      if (typeof store.deleteMany === "function") {
+        try {
+          const res = await store.deleteMany(bucketRef, keysToDelete);
+          deleted += res.deleted.length;
+        } catch {}
+      } else {
+        await runWithConcurrency(keysToDelete, 16, async (key) => {
+          try {
+            await store.delete(bucketRef, key);
+            deleted++;
+          } catch {}
+        });
+      }
     }
   }
 
   return { scanned, deleted };
+}
+
+/**
+ * Deletes physical objects and MongoDB chunk docs across many chunks in bulk/parallel
+ * using R2 batch delete (DeleteObjects) and aggregated bucket capacity accounting.
+ * Safe against concurrent sweepers/uploads via exact objectKey matching in findOneAndDelete.
+ */
+export async function deleteChunksBatch(
+  chunks: ChunkDoc[]
+): Promise<{ failedFileIds: Set<string>; failedChunkCount: number; freedBytes: number }> {
+  const failedFileIds = new Set<string>();
+  if (chunks.length === 0) {
+    return { failedFileIds, failedChunkCount: 0, freedBytes: 0 };
+  }
+
+  const bucketsCol = await collections.buckets();
+  const chunksCol = await collections.chunks();
+  const store = getChunkStore();
+
+  // 1. Prefetch all referenced buckets in one DB query
+  const uniqueBucketIdsMap = new Map<string, ObjectId>();
+  for (const chunk of chunks) {
+    for (const copy of chunk.copies) {
+      const bStr = copy.bucketId.toString();
+      if (!uniqueBucketIdsMap.has(bStr)) {
+        uniqueBucketIdsMap.set(bStr, copy.bucketId);
+      }
+    }
+  }
+
+  const bucketMap = new Map<string, BucketDoc>();
+  if (uniqueBucketIdsMap.size > 0) {
+    const bucketDocs = await bucketsCol
+      .find({ _id: { $in: Array.from(uniqueBucketIdsMap.values()) } })
+      .toArray();
+    for (const b of bucketDocs) {
+      bucketMap.set(b._id.toString(), b);
+    }
+  }
+
+  // 2. Group physical object keys by bucketId and execute batch deletes per bucket in parallel
+  const keysByBucket = new Map<string, Set<string>>();
+  for (const chunk of chunks) {
+    for (const copy of chunk.copies) {
+      const bStr = copy.bucketId.toString();
+      if (!bucketMap.has(bStr)) continue;
+      let set = keysByBucket.get(bStr);
+      if (!set) {
+        set = new Set<string>();
+        keysByBucket.set(bStr, set);
+      }
+      set.add(copy.objectKey);
+    }
+  }
+
+  const deletedKeysByBucket = new Map<string, Set<string>>();
+  await runWithConcurrency(Array.from(keysByBucket.entries()), 4, async ([bStr, keySet]) => {
+    const bucket = bucketMap.get(bStr);
+    if (!bucket) return;
+    const bucketRef = toBucketRef(bucket);
+    const keys = Array.from(keySet);
+    const clearedSet = new Set<string>();
+
+    if (typeof store.deleteMany === "function") {
+      try {
+        const res = await store.deleteMany(bucketRef, keys);
+        for (const k of res.deleted) {
+          clearedSet.add(k);
+        }
+      } catch {
+        // Leave clearedSet empty on batch transport exception so fallback handles safely
+      }
+    } else {
+      await runWithConcurrency(keys, 20, async (key) => {
+        try {
+          await store.delete(bucketRef, key);
+          clearedSet.add(key);
+        } catch (err) {
+          if (isMissingObjectError(err)) {
+            clearedSet.add(key);
+          }
+        }
+      });
+    }
+
+    deletedKeysByBucket.set(bStr, clearedSet);
+  });
+
+  // 3. Partition chunks into fully physically cleared vs partial/failed
+  const fullyClearedChunks: ChunkDoc[] = [];
+  const partialOrFailedChunks: ChunkDoc[] = [];
+
+  for (const chunk of chunks) {
+    const allCopiesCleared = chunk.copies.every((copy) => {
+      const bStr = copy.bucketId.toString();
+      if (!bucketMap.has(bStr)) return true; // Bucket removed from DB
+      return Boolean(deletedKeysByBucket.get(bStr)?.has(copy.objectKey));
+    });
+    if (allCopiesCleared) {
+      fullyClearedChunks.push(chunk);
+    } else {
+      partialOrFailedChunks.push(chunk);
+    }
+  }
+
+  // 4. Atomically claim and remove fully cleared ChunkDocs with exact objectKey matching
+  let freedBytes = 0;
+  let failedChunkCount = 0;
+  const freedPerBucket = new Map<string, { bytes: number; slots: number[] }>();
+  const racedChunks: ChunkDoc[] = [];
+
+  await runWithConcurrency(fullyClearedChunks, 24, async (chunk) => {
+    const expectedKeys = chunk.copies.map((c) => c.objectKey);
+    const distinctKeys = Array.from(new Set(expectedKeys));
+    const filter =
+      expectedKeys.length > 0 && distinctKeys.length === expectedKeys.length
+        ? {
+            _id: chunk._id,
+            copies: { $size: expectedKeys.length },
+            "copies.objectKey": { $all: distinctKeys },
+          }
+        : expectedKeys.length === 0
+        ? { _id: chunk._id, copies: { $size: 0 } }
+        : null;
+
+    const deletedDoc = filter ? await chunksCol.findOneAndDelete(filter) : null;
+    if (deletedDoc) {
+      freedBytes += deletedDoc.cipherSize;
+      for (const c of deletedDoc.copies) {
+        const bStr = c.bucketId.toString();
+        if (!bucketMap.has(bStr)) continue;
+        let agg = freedPerBucket.get(bStr);
+        if (!agg) {
+          agg = { bytes: 0, slots: [] };
+          freedPerBucket.set(bStr, agg);
+        }
+        agg.bytes += deletedDoc.cipherSize;
+        agg.slots.push(c.slot);
+      }
+      return;
+    }
+
+    // Either already deleted by another cleaner, or copies array changed mid-flight
+    const remaining = await chunksCol.findOne({ _id: chunk._id });
+    if (remaining) {
+      racedChunks.push(remaining);
+    }
+  });
+
+  // 5. Flush freed bucket bytes and slots in one update per bucket
+  // Wait until after partial copies are pulled too so all credits flush together cleanly.
+
+  // 6. For partial/failed chunks (at least one copy failed physical delete in step 2):
+  // Pull only the copies that DID clear physically in step 2 (without re-calling store.delete
+  // on already-failed copies) so remaining copies stay queued for the next cleanup sweep.
+  await runWithConcurrency(partialOrFailedChunks, 12, async (chunk) => {
+    let anyCopyStillPresent = false;
+    for (const copy of chunk.copies) {
+      const bStr = copy.bucketId.toString();
+      const bucketExists = bucketMap.has(bStr);
+      const cleared = !bucketExists || Boolean(deletedKeysByBucket.get(bStr)?.has(copy.objectKey));
+      if (!cleared) {
+        anyCopyStillPresent = true;
+        continue;
+      }
+
+      const prev = await chunksCol.findOneAndUpdate(
+        { _id: chunk._id, "copies.objectKey": copy.objectKey },
+        { $pull: { copies: { objectKey: copy.objectKey } } },
+        { returnDocument: "before" }
+      );
+      if (prev) {
+        freedBytes += chunk.cipherSize;
+        if (bucketExists) {
+          let agg = freedPerBucket.get(bStr);
+          if (!agg) {
+            agg = { bytes: 0, slots: [] };
+            freedPerBucket.set(bStr, agg);
+          }
+          agg.bytes += chunk.cipherSize;
+          agg.slots.push(copy.slot);
+        }
+      }
+    }
+
+    if (!anyCopyStillPresent) {
+      await chunksCol.findOneAndDelete({ _id: chunk._id, copies: { $size: 0 } });
+      const stillThere = await chunksCol.findOne({ _id: chunk._id }, { projection: { _id: 1 } });
+      if (!stillThere) {
+        return;
+      }
+    }
+
+    failedChunkCount++;
+    failedFileIds.add(chunk.fileId.toString());
+  });
+
+  await Promise.all(
+    Array.from(freedPerBucket.entries()).map(([bStr, agg]) => {
+      const bucket = bucketMap.get(bStr);
+      if (!bucket) return Promise.resolve();
+      return freeCommittedChunkStorageBatch(bucket._id, agg.bytes, agg.slots).catch(() => {});
+    })
+  );
+
+  // 7. Handle any rare raced chunks whose copies array changed mid-flight
+  await runWithConcurrency(racedChunks, 12, async (chunk) => {
+    const res = await deleteChunkCopiesAndDoc(chunk);
+    freedBytes += res.freedBytes;
+    if (!res.deleted) {
+      failedChunkCount++;
+      failedFileIds.add(chunk.fileId.toString());
+    }
+  });
+
+  return { failedFileIds, failedChunkCount, freedBytes };
 }
 
 /**

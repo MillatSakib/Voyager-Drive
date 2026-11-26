@@ -1,6 +1,5 @@
 import { NextRequest } from "next/server";
-import { ObjectId } from "mongodb";
-import { collections } from "@/lib/db";
+import { collections, requireObjectId } from "@/lib/db";
 import { validateSession } from "@/lib/auth/session";
 import { getNodeById } from "@/lib/nodes/repo";
 import { okResponse, errorResponse, UnauthorizedError, NotFoundError } from "@/lib/http";
@@ -15,7 +14,7 @@ export async function GET(
     if (!auth) throw new UnauthorizedError("Not authenticated");
 
     const { id } = await params;
-    const nodeId = new ObjectId(id);
+    const nodeId = requireObjectId(id, () => new NotFoundError("Item not found"));
     const node = await getNodeById(nodeId);
     if (!node || !node.ownerId.equals(auth.user._id)) {
       throw new NotFoundError("Item not found");

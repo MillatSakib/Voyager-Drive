@@ -7,6 +7,7 @@ import { authorize } from "@/lib/authz";
 import { encryptVault } from "@/lib/crypto/vault";
 import { getChunkStore } from "@/lib/storage";
 import { reconcileClusterStorage } from "@/lib/storage/allocator";
+import { listUserBucketsFormatted } from "@/lib/nodes/repo";
 import { scheduleStaleUploadSweep } from "@/lib/jobs/cleanup";
 import { env } from "@/lib/env";
 import { logAudit } from "@/lib/audit";
@@ -17,47 +18,21 @@ export const dynamic = "force-dynamic";
 
 export async function GET(req: NextRequest) {
   try {
-    const auth = await validateSession(req);
+    const auth = await validateSession(req, { touchMinIntervalMs: 30_000 });
     if (!auth) throw new UnauthorizedError("Not authenticated");
 
     const url = new URL(req.url);
     const isSystemAdmin = auth.user.role === "admin" || auth.user.role === "owner";
     const showAll = url.searchParams.get("all") === "true" && isSystemAdmin;
 
-    await reconcileClusterStorage();
+    if (url.searchParams.get("reconcile") === "1") {
+      await reconcileClusterStorage();
+    }
     scheduleStaleUploadSweep();
 
-    const bucketsCol = await collections.buckets();
-    const query: any = (showAll && isSystemAdmin)
-      ? {}
-      : {
-          $or: [
-            { ownerId: auth.user._id },
-            ...(isSystemAdmin ? [{ ownerId: { $exists: false } }, { ownerId: null }] : []),
-          ],
-        };
+    const buckets = await listUserBucketsFormatted(auth.user._id, auth.user.role, showAll);
 
-    const buckets = await bucketsCol.find(query).sort({ createdAt: 1 }).toArray();
-
-    const formatted = buckets.map((b) => ({
-      id: b._id.toString(),
-      label: b.label,
-      cloudAccountId: b.cloudAccountId,
-      cloudAccountAlias: b.cloudAccountAlias,
-      bucketName: b.bucketName,
-      endpoint: b.endpoint,
-      capacityBytes: b.capacityBytes,
-      usedBytes: b.usedBytes,
-      reservedBytes: b.reservedBytes,
-      status: b.status,
-      nextSlot: b.nextSlot,
-      lastProbeAt: b.lastProbeAt,
-      lastProbeOk: b.lastProbeOk,
-      lastProbeMs: b.lastProbeMs,
-      createdAt: b.createdAt,
-    }));
-
-    return okResponse({ buckets: formatted });
+    return okResponse({ buckets });
   } catch (err) {
     return errorResponse(err);
   }

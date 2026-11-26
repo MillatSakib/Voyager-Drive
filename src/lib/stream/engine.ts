@@ -1,7 +1,9 @@
-import { collections, NodeDoc, ChunkDoc } from "../db";
+import { collections, NodeDoc, ChunkDoc, BucketDoc } from "../db";
+import { ObjectId } from "mongodb";
 import { unwrapDek } from "../crypto/dek";
 import { decryptChunk } from "../crypto/chunkcrypt";
 import { getChunkStore } from "../storage";
+import { isMissingObjectError } from "../storage/cleanup";
 import { chunkCache } from "./cache";
 import { NotFoundError } from "../http";
 
@@ -51,6 +53,17 @@ export async function createContentStream(options: StreamChunkEngineOptions): Pr
 
   const store = getChunkStore();
   const bucketsCol = await collections.buckets();
+  const bucketCache = new Map<string, BucketDoc | null>();
+
+  const getBucketCached = async (bucketId: ObjectId): Promise<BucketDoc | null> => {
+    const key = bucketId.toString();
+    if (bucketCache.has(key)) {
+      return bucketCache.get(key) || null;
+    }
+    const doc = await bucketsCol.findOne({ _id: bucketId });
+    bucketCache.set(key, doc);
+    return doc;
+  };
 
   const streamAbort = new AbortController();
   const forwardAbort = () => streamAbort.abort();
@@ -75,19 +88,21 @@ export async function createContentStream(options: StreamChunkEngineOptions): Pr
       throw new NotFoundError(`Missing chunk index ${chunkIndex}`);
     }
 
-    // Try healthy primary / replica copies first
+    // Pass 1: Try healthy copies on non-offline buckets
     let storedBuffer: Buffer | null = null;
     let successfulCopy: any = null;
     let lastErr: any = null;
+    const attemptedKeys = new Set<string>();
 
     for (const copy of chunkDoc.copies) {
       if (effectiveSignal.aborted) {
         throw new DOMException("Aborted", "AbortError");
       }
       if (copy.state === "corrupt" || copy.state === "missing") continue;
-      const bucket = await bucketsCol.findOne({ _id: copy.bucketId });
+      const bucket = await getBucketCached(copy.bucketId);
       if (!bucket || bucket.status === "offline") continue;
 
+      attemptedKeys.add(`${bucket._id.toString()}:${copy.objectKey}`);
       try {
         storedBuffer = await store.get(
           {
@@ -108,14 +123,19 @@ export async function createContentStream(options: StreamChunkEngineOptions): Pr
       }
     }
 
-    // Resilient Fallback: If no "ok" copy was found, attempt any available copy
+    // Pass 2 (Resilient Fallback): Try any unattempted copy (including offline/flagged buckets)
+    // because GCM authentication in decryptChunk still guarantees bit-exact integrity.
     if (!storedBuffer) {
       for (const copy of chunkDoc.copies) {
         if (effectiveSignal.aborted) {
           throw new DOMException("Aborted", "AbortError");
         }
-        const bucket = await bucketsCol.findOne({ _id: copy.bucketId });
-        if (!bucket || bucket.status === "offline") continue;
+        const bucket = await getBucketCached(copy.bucketId);
+        if (!bucket) continue;
+
+        const attemptKey = `${bucket._id.toString()}:${copy.objectKey}`;
+        if (attemptedKeys.has(attemptKey)) continue;
+        attemptedKeys.add(attemptKey);
 
         try {
           storedBuffer = await store.get(
@@ -141,7 +161,10 @@ export async function createContentStream(options: StreamChunkEngineOptions): Pr
     }
 
     if (!storedBuffer) {
-      throw lastErr || new NotFoundError(`Unable to retrieve chunk ${chunkIndex} from available copies`);
+      if (!lastErr || isMissingObjectError(lastErr)) {
+        throw new NotFoundError(`Unable to retrieve chunk ${chunkIndex} from available copies`);
+      }
+      throw lastErr;
     }
 
     // Decrypt and authenticate GCM tag
@@ -164,12 +187,46 @@ export async function createContentStream(options: StreamChunkEngineOptions): Pr
     return plainChunk;
   };
 
+  // Eagerly prefetch & verify the first chunk BEFORE returning ReadableStream so missing chunks/buckets
+  // return proper HTTP 404/500 error responses instead of HTTP 200 + "failed to pipe response".
+  let prefetchedFirstChunk: Buffer | null = null;
+  if (startChunkIdx <= endChunkIdx) {
+    try {
+      prefetchedFirstChunk = await getDecryptedChunk(startChunkIdx);
+    } catch (err) {
+      signal?.removeEventListener("abort", forwardAbort);
+      throw err;
+    }
+  }
+
   let currentChunkIdx = startChunkIdx;
   let streamCancelled = false;
+  let prefetchState: { index: number; promise: Promise<Buffer> } | null = null;
+
+  const scheduleNextPrefetch = (nextIdx: number) => {
+    if (
+      streamCancelled ||
+      effectiveSignal.aborted ||
+      nextIdx > endChunkIdx ||
+      prefetchState?.index === nextIdx
+    ) {
+      return;
+    }
+    const promise = getDecryptedChunk(nextIdx);
+    // Attach no-op handler so an early cancel/abort never emits an UnhandledPromiseRejection
+    promise.catch(() => {});
+    prefetchState = { index: nextIdx, promise };
+  };
+
+  if (startChunkIdx + 1 <= endChunkIdx) {
+    scheduleNextPrefetch(startChunkIdx + 1);
+  }
 
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
       if (streamCancelled || effectiveSignal.aborted || currentChunkIdx > endChunkIdx) {
+        prefetchedFirstChunk = null;
+        prefetchState = null;
         signal?.removeEventListener("abort", forwardAbort);
         try {
           controller.close();
@@ -178,10 +235,23 @@ export async function createContentStream(options: StreamChunkEngineOptions): Pr
       }
 
       try {
-        const plainChunk = await getDecryptedChunk(currentChunkIdx);
+        let plainChunk: Buffer;
+        if (currentChunkIdx === startChunkIdx && prefetchedFirstChunk) {
+          plainChunk = prefetchedFirstChunk;
+          prefetchedFirstChunk = null;
+        } else if (prefetchState && prefetchState.index === currentChunkIdx) {
+          const p = prefetchState.promise;
+          prefetchState = null;
+          plainChunk = await p;
+        } else {
+          plainChunk = await getDecryptedChunk(currentChunkIdx);
+        }
         if (streamCancelled || effectiveSignal.aborted) {
           return;
         }
+
+        // Start 1-chunk read-ahead for smooth pipelined streaming across R2 & network hops
+        scheduleNextPrefetch(currentChunkIdx + 1);
 
         // Byte offsets within this chunk
         const chunkStartByte = currentChunkIdx * chunkSize;
@@ -195,10 +265,12 @@ export async function createContentStream(options: StreamChunkEngineOptions): Pr
 
         currentChunkIdx++;
         if (currentChunkIdx > endChunkIdx) {
+          prefetchState = null;
           signal?.removeEventListener("abort", forwardAbort);
           controller.close();
         }
       } catch (err) {
+        prefetchState = null;
         signal?.removeEventListener("abort", forwardAbort);
         if (!streamCancelled && !effectiveSignal.aborted) {
           try {
@@ -209,6 +281,8 @@ export async function createContentStream(options: StreamChunkEngineOptions): Pr
     },
     cancel() {
       streamCancelled = true;
+      prefetchedFirstChunk = null;
+      prefetchState = null;
       signal?.removeEventListener("abort", forwardAbort);
       streamAbort.abort();
     },

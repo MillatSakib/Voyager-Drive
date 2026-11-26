@@ -152,11 +152,44 @@ export const Sidebar: React.FC<SidebarProps> = ({
           {/* R2 Cloud Status */}
           <div className="pt-2 border-t border-black/[0.04] dark:border-white/[0.06] flex items-center justify-between text-[10px]">
             <span className="text-slate-500 dark:text-slate-400">R2 Storage:</span>
-            {stats && (stats.bucketsCount ?? 0) > 0 ? (
-              <span className="inline-flex items-center gap-1 font-semibold text-emerald-500 truncate ml-1">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse shrink-0" />
-                <span className="truncate">Connected ({stats.bucketName})</span>
+            {!stats ? (
+              <span className="inline-flex items-center gap-1 font-semibold text-zinc-400">
+                <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse shrink-0" />
+                Loading...
               </span>
+            ) : (stats.activeBucketsCount ?? stats.bucketsCount ?? 0) > 0 ? (
+              (stats.offlineBucketsCount ?? 0) > 0 || (stats.readonlyBucketsCount ?? 0) > 0 ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onSelectCategory("sector-map");
+                    if (isMobileOpen) onCloseMobile();
+                  }}
+                  title="Some buckets are offline or read-only — click to open Sector Map"
+                  className="inline-flex items-center gap-1 font-semibold text-amber-500 hover:underline truncate ml-1 cursor-pointer"
+                >
+                  <span className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse shrink-0" />
+                  <span className="truncate">{stats.bucketName}</span>
+                </button>
+              ) : (
+                <span className="inline-flex items-center gap-1 font-semibold text-emerald-500 truncate ml-1">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse shrink-0" />
+                  <span className="truncate">Connected ({stats.bucketName})</span>
+                </span>
+              )
+            ) : (stats.bucketsCount ?? 0) > 0 ? (
+              <button
+                type="button"
+                onClick={() => {
+                  onSelectCategory("sector-map");
+                  if (isMobileOpen) onCloseMobile();
+                }}
+                title="Buckets are offline or read-only — click to test connection in Sector Map"
+                className="inline-flex items-center gap-1 font-semibold text-red-500 hover:underline truncate ml-1 cursor-pointer"
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-red-500 shrink-0" />
+                <span className="truncate">{stats.bucketName}</span>
+              </button>
             ) : (
               <span className="inline-flex items-center gap-1 font-semibold text-zinc-400" title="No storage buckets connected yet">
                 <span className="w-1.5 h-1.5 rounded-full bg-zinc-500 shrink-0" />
@@ -173,13 +206,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 if (isMobileOpen) onCloseMobile();
               }}
               className={`w-full py-1.5 px-2.5 rounded-xl text-[11px] font-semibold inline-flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
-                !stats || (stats.bucketsCount ?? 0) === 0
+                stats && (stats.bucketsCount ?? 0) === 0
                   ? "bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white shadow-md shadow-red-600/25"
                   : "bg-white dark:bg-white/5 hover:bg-red-500/10 text-slate-700 dark:text-zinc-300 hover:text-red-600 dark:hover:text-red-400 border border-black/[0.06] dark:border-white/10"
               }`}
             >
               <Plus className="w-3.5 h-3.5" />
-              <span>{!stats || (stats.bucketsCount ?? 0) === 0 ? "Add R2 Storage" : "Add Storage Bucket"}</span>
+              <span>{stats && (stats.bucketsCount ?? 0) === 0 ? "Add R2 Storage" : "Add Storage Bucket"}</span>
             </button>
           )}
         </div>

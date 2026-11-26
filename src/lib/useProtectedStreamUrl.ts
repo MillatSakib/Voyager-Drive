@@ -1,6 +1,32 @@
 "use client";
 
 import { useState, useEffect } from "react";
+import { CloudFile } from "./types";
+
+const RASTER_IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp|ico|cur|tiff?|avif|apng|heic|heif)$/i;
+const ALL_IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|svg|bmp|ico|cur|tiff?|avif|apng|heic|heif)$/i;
+
+export function getCardPreviewConfig(file: Pick<CloudFile, "id" | "name" | "category" | "contentType" | "previewUrl" | "downloadRestricted" | "allowDownload">) {
+  const previewSrc =
+    file.previewUrl || (file.id ? `/api/nodes/${file.id}/content?disposition=inline` : undefined);
+  const isImage = file.category === "image" || ALL_IMAGE_EXT_RE.test(file.name);
+  const isSvg = file.contentType === "image/svg+xml" || /\.svg$/i.test(file.name);
+  const isRasterImage =
+    isImage && !isSvg && (file.category === "image" || file.contentType?.startsWith("image/") || RASTER_IMAGE_EXT_RE.test(file.name));
+  const isRestricted = Boolean(file.downloadRestricted || file.allowDownload === false);
+  const isSharePreview = Boolean(file.previewUrl?.startsWith("/api/s/"));
+  const directThumbSrc =
+    !isSharePreview && isRasterImage && file.id ? `/api/nodes/${file.id}/thumb` : null;
+
+  return {
+    previewSrc,
+    isImage,
+    isSvg,
+    isRestricted,
+    directThumbSrc,
+    requiresStreamTicketForCardImg: Boolean(previewSrc && isImage && !directThumbSrc),
+  };
+}
 
 export function deriveStreamTicketUrl(src: string, explicitTicketUrl?: string): string {
   if (explicitTicketUrl) return explicitTicketUrl;

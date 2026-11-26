@@ -207,21 +207,34 @@ export async function releaseChunkStorage(
   await bucketsCol.updateOne({ _id: bucketId }, [{ $set: setStage }]);
 }
 
+export async function freeCommittedChunkStorageBatch(
+  bucketId: ObjectId,
+  totalCipherSize: number,
+  slots: number[]
+): Promise<void> {
+  if (totalCipherSize <= 0 && slots.length === 0) return;
+  const bucketsCol = await collections.buckets();
+  const uniqueSlots = slots.length > 0 ? Array.from(new Set(slots)) : [];
+  const setStage: Record<string, unknown> = {};
+  if (totalCipherSize > 0) {
+    setStage.usedBytes = {
+      $max: [0, { $subtract: [{ $ifNull: ["$usedBytes", 0] }, totalCipherSize] }],
+    };
+  }
+  if (uniqueSlots.length > 0) {
+    setStage.freeSlots = { $setUnion: [{ $ifNull: ["$freeSlots", []] }, uniqueSlots] };
+  }
+  if (Object.keys(setStage).length > 0) {
+    await bucketsCol.updateOne({ _id: bucketId }, [{ $set: setStage }]);
+  }
+}
+
 export async function freeCommittedChunkStorage(
   bucketId: ObjectId,
   cipherSize: number,
   slot?: number
 ): Promise<void> {
-  const bucketsCol = await collections.buckets();
-  const setStage: Record<string, unknown> = {
-    usedBytes: {
-      $max: [0, { $subtract: [{ $ifNull: ["$usedBytes", 0] }, cipherSize] }],
-    },
-  };
-  if (slot !== undefined) {
-    setStage.freeSlots = { $setUnion: [{ $ifNull: ["$freeSlots", []] }, [slot]] };
-  }
-  await bucketsCol.updateOne({ _id: bucketId }, [{ $set: setStage }]);
+  await freeCommittedChunkStorageBatch(bucketId, cipherSize, slot !== undefined ? [slot] : []);
 }
 
 export async function reconcileClusterStorage(): Promise<void> {
@@ -229,16 +242,25 @@ export async function reconcileClusterStorage(): Promise<void> {
     const chunksCol = await collections.chunks();
     const bucketsCol = await collections.buckets();
 
-    // Count all physical non-missing copies (data + thumb) so thumbnails and corrupt copies are accounted
-    const allChunks = await chunksCol.find({ kind: { $in: ["data", "thumb"] } }).toArray();
-    const bucketUsage = new Map<string, number>();
+    // Aggregate physical non-missing copies (data + thumb) inside MongoDB without loading all chunks
+    const usageAgg = await chunksCol
+      .aggregate<{ _id: ObjectId; totalUsed: number }>([
+        { $match: { kind: { $in: ["data", "thumb"] } } },
+        { $unwind: "$copies" },
+        { $match: { "copies.state": { $ne: "missing" } } },
+        {
+          $group: {
+            _id: "$copies.bucketId",
+            totalUsed: { $sum: { $ifNull: ["$cipherSize", 0] } },
+          },
+        },
+      ])
+      .toArray();
 
-    for (const chunk of allChunks) {
-      for (const copy of chunk.copies) {
-        if (copy.state !== "missing") {
-          const bId = copy.bucketId.toString();
-          bucketUsage.set(bId, (bucketUsage.get(bId) || 0) + (chunk.cipherSize || 0));
-        }
+    const bucketUsage = new Map<string, number>();
+    for (const row of usageAgg) {
+      if (row._id) {
+        bucketUsage.set(row._id.toString(), row.totalUsed || 0);
       }
     }
 

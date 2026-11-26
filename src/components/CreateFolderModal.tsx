@@ -25,6 +25,7 @@ export const CreateFolderModal: React.FC<CreateFolderModalProps> = ({
     if (isOpen) {
       setFolderName("");
       setError(null);
+      setLoading(false);
       setTimeout(() => inputRef.current?.focus(), 50);
     }
   }, [isOpen]);
@@ -32,11 +33,11 @@ export const CreateFolderModal: React.FC<CreateFolderModalProps> = ({
   useEffect(() => {
     if (!isOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape" && !loading) onClose();
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isOpen, onClose]);
+  }, [isOpen, loading, onClose]);
 
   if (!isOpen) return null;
 
@@ -93,7 +94,8 @@ export const CreateFolderModal: React.FC<CreateFolderModalProps> = ({
           </div>
           <button
             onClick={onClose}
-            className="p-1.5 rounded-xl text-slate-400 hover:text-red-500 hover:bg-black/[0.04] dark:hover:bg-white/[0.05] transition-colors"
+            disabled={loading}
+            className="p-1.5 rounded-xl text-slate-400 hover:text-red-500 hover:bg-black/[0.04] dark:hover:bg-white/[0.05] transition-colors disabled:opacity-50 cursor-pointer"
           >
             <X className="w-5 h-5" />
           </button>

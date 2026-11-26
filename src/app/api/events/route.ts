@@ -5,6 +5,11 @@ import { validateSession } from "@/lib/auth/session";
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
+// Close cleanly before Vercel's 60s maxDuration so EventSource reconnects without Lambda timeout errors
+const STREAM_MAX_LIFETIME_MS = 50_000;
+const HEARTBEAT_INTERVAL_MS = 20_000;
+const SSE_RETRY_MS = 5_000;
+
 export async function GET(req: NextRequest) {
   const auth = await validateSession(req);
   if (!auth) {
@@ -26,6 +31,7 @@ export async function GET(req: NextRequest) {
   const callerUserId = auth.user._id.toString();
   let cleaned = false;
   let heartbeat: ReturnType<typeof setInterval> | null = null;
+  let lifetimeTimer: ReturnType<typeof setTimeout> | null = null;
 
   const cleanup = () => {
     if (cleaned) return;
@@ -33,6 +39,10 @@ export async function GET(req: NextRequest) {
     if (heartbeat) {
       clearInterval(heartbeat);
       heartbeat = null;
+    }
+    if (lifetimeTimer) {
+      clearTimeout(lifetimeTimer);
+      lifetimeTimer = null;
     }
     clusterBus.off("cluster_event", sendEvent);
     req.signal.removeEventListener("abort", cleanup);
@@ -63,17 +73,24 @@ export async function GET(req: NextRequest) {
   clusterBus.on("cluster_event", sendEvent);
   req.signal.addEventListener("abort", cleanup, { once: true });
 
-  // Initial keepalive ping & periodic heartbeat to reap half-open dead sockets
-  writer.write(encoder.encode(": keepalive\n\n")).catch(() => cleanup());
+  // Initial retry directive + keepalive ping & periodic heartbeat to reap half-open dead sockets
+  writer.write(encoder.encode(`retry: ${SSE_RETRY_MS}\n: keepalive\n\n`)).catch(() => cleanup());
   heartbeat = setInterval(() => {
     if (cleaned || req.signal.aborted) {
       cleanup();
       return;
     }
     writer.write(encoder.encode(": ping\n\n")).catch(() => cleanup());
-  }, 25_000);
+  }, HEARTBEAT_INTERVAL_MS);
   if (typeof heartbeat.unref === "function") {
     heartbeat.unref();
+  }
+
+  lifetimeTimer = setTimeout(() => {
+    cleanup();
+  }, STREAM_MAX_LIFETIME_MS);
+  if (typeof lifetimeTimer.unref === "function") {
+    lifetimeTimer.unref();
   }
 
   return new Response(responseStream.readable, {

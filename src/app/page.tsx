@@ -23,6 +23,7 @@ import {
   Upload,
   FolderUp,
   HardDrive,
+  Loader2,
 } from "lucide-react";
 import { Navbar } from "@/components/Navbar";
 import { Sidebar } from "@/components/Sidebar";
@@ -171,6 +172,32 @@ export default function DrivePage() {
   const [renameTarget, setRenameTarget] = useState<CloudFile | null>(null);
   const [moveCopyTarget, setMoveCopyTarget] = useState<{ file: CloudFile; mode: "move" | "copy" } | null>(null);
   const [isAddBucketOpen, setIsAddBucketOpen] = useState(false);
+  const [isLoggingOut, setIsLoggingOut] = useState(false);
+  const [starringIds, setStarringIds] = useState<string[]>([]);
+  const [backgroundTasks, setBackgroundTasks] = useState<Array<{ id: string; label: string }>>([]);
+  const pendingNodeActionKeysRef = useRef<Set<string>>(new Set());
+
+  const runWithBackgroundIndicator = useCallback(
+    async <T,>(label: string, task: () => Promise<T>, lockKey?: string): Promise<T | undefined> => {
+      if (lockKey && pendingNodeActionKeysRef.current.has(lockKey)) {
+        return undefined;
+      }
+      if (lockKey) {
+        pendingNodeActionKeysRef.current.add(lockKey);
+      }
+      const taskId = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      setBackgroundTasks((prev) => [...prev, { id: taskId, label }]);
+      try {
+        return await task();
+      } finally {
+        setBackgroundTasks((prev) => prev.filter((t) => t.id !== taskId));
+        if (lockKey) {
+          pendingNodeActionKeysRef.current.delete(lockKey);
+        }
+      }
+    },
+    []
+  );
 
   // Upload input refs & edit permissions
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -272,13 +299,94 @@ export default function DrivePage() {
     [updateDriveSnapshot]
   );
 
-  // Check auth on boot
+  const buildStatsFromBuckets = useCallback(
+    (
+      buckets: Array<{
+        capacityBytes: number;
+        usedBytes: number;
+        reservedBytes: number;
+        status?: string;
+      }>,
+      totalFilesCount: number
+    ): StorageStats => {
+      const total = buckets.reduce((acc, b) => acc + b.capacityBytes, 0);
+      const used = buckets.reduce((acc, b) => acc + b.usedBytes + b.reservedBytes, 0);
+      const pct = total > 0 ? Math.round((used / total) * 100) : 0;
+      const activeCount = buckets.filter((b) => !b.status || b.status === "active").length;
+      const offlineCount = buckets.filter((b) => b.status === "offline").length;
+      const readonlyCount = buckets.filter((b) => b.status === "readonly").length;
+
+      let bucketLabel = "0 Active Buckets";
+      if (buckets.length > 0) {
+        if (activeCount === buckets.length) {
+          bucketLabel = `${activeCount} Active Bucket${activeCount > 1 ? "s" : ""}`;
+        } else if (activeCount > 0) {
+          bucketLabel = `${activeCount}/${buckets.length} Active (${
+            offlineCount > 0 ? `${offlineCount} Offline` : `${readonlyCount} Read-Only`
+          })`;
+        } else if (offlineCount > 0) {
+          bucketLabel = `${offlineCount} Offline Bucket${offlineCount > 1 ? "s" : ""}`;
+        } else {
+          bucketLabel = `${readonlyCount || buckets.length} Read-Only Bucket${buckets.length > 1 ? "s" : ""}`;
+        }
+      }
+
+      return {
+        usedBytes: used,
+        totalBytes: total,
+        usedFormatted: formatBytes(used),
+        totalFormatted: formatBytes(total),
+        percentUsed: pct,
+        totalFiles: totalFilesCount,
+        isR2Configured: activeCount > 0,
+        bucketName: bucketLabel,
+        bucketsCount: buckets.length,
+        activeBucketsCount: activeCount,
+        offlineBucketsCount: offlineCount,
+        readonlyBucketsCount: readonlyCount,
+      };
+    },
+    []
+  );
+
+  // Single-roundtrip boot: validates session AND fetches full snapshot + buckets together
   const checkAuth = useCallback(async () => {
+    const requestEpoch = authEpochRef.current;
     try {
-      const res = await fetch("/api/auth/me", { cache: "no-store" });
+      const res = await fetch("/api/nodes?snapshot=1&bootstrap=1", { cache: "no-store" });
+      if (res.status === 401) {
+        resetSessionState({ clearHash: false });
+        return;
+      }
       const data = await res.json();
-      if (res.ok && data.ok) {
+      if (authEpochRef.current !== requestEpoch) return;
+
+      if (res.ok && data.ok && data.user) {
         lastSessionRefreshAtRef.current = Date.now();
+        const ownedNodes: CachedDriveNode[] = Array.isArray(data.nodes)
+          ? data.nodes.map(normalizeApiNode)
+          : [];
+        const sharedNodes: CachedDriveNode[] = Array.isArray(data.sharedNodes)
+          ? data.sharedNodes.map(normalizeApiNode)
+          : [];
+        const readyFileCount = ownedNodes.filter((n) => n.status === "ready" && n.type === "file").length;
+        const computedStats = Array.isArray(data.buckets)
+          ? buildStatsFromBuckets(data.buckets, readyFileCount)
+          : driveSnapshotRef.current?.stats || null;
+
+        const newSnapshot: DriveSnapshot = {
+          userId: data.user.id,
+          loadedAt: Date.now(),
+          nodes: ownedNodes,
+          sharedNodes,
+          sharedSubfolders: {},
+          stats: computedStats,
+        };
+        updateDriveSnapshot(newSnapshot);
+        if (computedStats) {
+          setStats(computedStats);
+        }
+
         setUserProfile((prev: any) => {
           if (prev?.id && prev.id !== data.user?.id) {
             authEpochRef.current += 1;
@@ -295,7 +403,7 @@ export default function DrivePage() {
     } catch {
       resetSessionState({ clearHash: false });
     }
-  }, [resetSessionState]);
+  }, [buildStatsFromBuckets, resetSessionState, updateDriveSnapshot]);
 
   // Slide backend session silently while site is open or user interacts
   const refreshSession = useCallback(
@@ -376,7 +484,7 @@ export default function DrivePage() {
     };
   }, [isAuthenticated, refreshSession]);
 
-  // Load cluster stats (used for initial snapshot or when bucket configuration changes)
+  // Load cluster stats (used when bucket configuration or physical utilization changes)
   const loadStats = useCallback(async (force = false) => {
     if (!force && driveSnapshotRef.current?.stats) {
       setStats(driveSnapshotRef.current.stats);
@@ -386,32 +494,19 @@ export default function DrivePage() {
       const res = await fetch("/api/admin/buckets");
       const data = await res.json();
       if (data.ok && data.buckets) {
-        const total = data.buckets.reduce((acc: number, b: any) => acc + b.capacityBytes, 0);
-        const used = data.buckets.reduce((acc: number, b: any) => acc + b.usedBytes + b.reservedBytes, 0);
-        const pct = total > 0 ? Math.round((used / total) * 100) : 0;
-        const computedStats: StorageStats = {
-          usedBytes: used,
-          totalBytes: total,
-          usedFormatted: formatBytes(used),
-          totalFormatted: formatBytes(total),
-          percentUsed: pct,
-          totalFiles: driveSnapshotRef.current?.nodes.filter((n) => n.status === "ready" && n.type === "file").length || 0,
-          isR2Configured: data.buckets.length > 0,
-          bucketName:
-            data.buckets.length > 0
-              ? `${data.buckets.length} Active Bucket${data.buckets.length > 1 ? "s" : ""}`
-              : "0 Active Buckets",
-          bucketsCount: data.buckets.length,
-        };
+        const totalFilesCount =
+          driveSnapshotRef.current?.nodes.filter((n) => n.status === "ready" && n.type === "file")
+            .length || 0;
+        const computedStats = buildStatsFromBuckets(data.buckets, totalFilesCount);
         setStats(computedStats);
         updateDriveSnapshot((prev) => (prev ? { ...prev, stats: computedStats } : prev));
         return computedStats;
       }
     } catch {}
     return null;
-  }, [updateDriveSnapshot]);
+  }, [buildStatsFromBuckets, updateDriveSnapshot]);
 
-  // Fetch complete drive JSON snapshot once per session (subsequent navigations read from memory)
+  // Fetch complete drive JSON snapshot once per session or on explicit refresh (single request)
   const loadDriveSnapshot = useCallback(
     async (force = false) => {
       if (!isAuthenticated || !userProfile?.id) return;
@@ -432,10 +527,10 @@ export default function DrivePage() {
       setError(null);
 
       try {
-        const [snapshotRes, bucketsRes] = await Promise.all([
-          fetch("/api/nodes?snapshot=1", { cache: "no-store", signal: abortController.signal }),
-          fetch("/api/admin/buckets", { cache: "no-store", signal: abortController.signal }),
-        ]);
+        const snapshotRes = await fetch("/api/nodes?snapshot=1&bootstrap=1", {
+          cache: "no-store",
+          signal: abortController.signal,
+        });
 
         if (abortController.signal.aborted || authEpochRef.current !== requestEpoch) return;
 
@@ -458,29 +553,10 @@ export default function DrivePage() {
           ? snapshotData.sharedNodes.map(normalizeApiNode)
           : [];
 
-        let computedStats: StorageStats | null = driveSnapshotRef.current?.stats || null;
-        try {
-          const bucketsData = await bucketsRes.json();
-          if (bucketsData.ok && bucketsData.buckets) {
-            const total = bucketsData.buckets.reduce((acc: number, b: any) => acc + b.capacityBytes, 0);
-            const used = bucketsData.buckets.reduce((acc: number, b: any) => acc + b.usedBytes + b.reservedBytes, 0);
-            const pct = total > 0 ? Math.round((used / total) * 100) : 0;
-            computedStats = {
-              usedBytes: used,
-              totalBytes: total,
-              usedFormatted: formatBytes(used),
-              totalFormatted: formatBytes(total),
-              percentUsed: pct,
-              totalFiles: ownedNodes.filter((n) => n.status === "ready" && n.type === "file").length,
-              isR2Configured: bucketsData.buckets.length > 0,
-              bucketName:
-                bucketsData.buckets.length > 0
-                  ? `${bucketsData.buckets.length} Active Bucket${bucketsData.buckets.length > 1 ? "s" : ""}`
-                  : "0 Active Buckets",
-              bucketsCount: bucketsData.buckets.length,
-            };
-          }
-        } catch {}
+        const totalFilesCount = ownedNodes.filter((n) => n.status === "ready" && n.type === "file").length;
+        const computedStats = Array.isArray(snapshotData.buckets)
+          ? buildStatsFromBuckets(snapshotData.buckets, totalFilesCount)
+          : driveSnapshotRef.current?.stats || null;
 
         if (abortController.signal.aborted || authEpochRef.current !== requestEpoch) return;
 
@@ -511,7 +587,7 @@ export default function DrivePage() {
         }
       }
     },
-    [isAuthenticated, userProfile?.id, updateDriveSnapshot, resetSessionState]
+    [isAuthenticated, userProfile?.id, buildStatsFromBuckets, updateDriveSnapshot, resetSessionState]
   );
 
   useEffect(() => {
@@ -629,24 +705,30 @@ export default function DrivePage() {
 
   // Handle logout
   const handleLogout = async () => {
-    const activeUploads = Array.from(uploadServerIdsRef.current.values());
-    for (const controller of uploadControllersRef.current.values()) {
-      controller.abort();
-    }
-    if (activeUploads.length > 0) {
-      await Promise.race([
-        Promise.allSettled(
-          activeUploads.map((serverId) =>
-            fetch(`/api/uploads/${serverId}`, { method: "DELETE", keepalive: true }).catch(() => {})
-          )
-        ),
-        new Promise((resolve) => setTimeout(resolve, 800)),
-      ]);
-    }
+    if (isLoggingOut) return;
+    setIsLoggingOut(true);
     try {
-      await fetch("/api/auth/logout", { method: "POST" });
-    } catch {}
-    resetSessionState({ clearHash: true });
+      const activeUploads = Array.from(uploadServerIdsRef.current.values());
+      for (const controller of uploadControllersRef.current.values()) {
+        controller.abort();
+      }
+      if (activeUploads.length > 0) {
+        await Promise.race([
+          Promise.allSettled(
+            activeUploads.map((serverId) =>
+              fetch(`/api/uploads/${serverId}`, { method: "DELETE", keepalive: true }).catch(() => {})
+            )
+          ),
+          new Promise((resolve) => setTimeout(resolve, 800)),
+        ]);
+      }
+      try {
+        await fetch("/api/auth/logout", { method: "POST" });
+      } catch {}
+      resetSessionState({ clearHash: true });
+    } finally {
+      setIsLoggingOut(false);
+    }
   };
 
   const uploadChunkWithProgress = (
@@ -663,6 +745,7 @@ export default function DrivePage() {
 
       const xhr = new XMLHttpRequest();
       xhr.open("PUT", url);
+      xhr.timeout = 55_000;
       xhr.setRequestHeader("Content-Type", "application/octet-stream");
 
       const handleAbort = () => xhr.abort();
@@ -687,6 +770,11 @@ export default function DrivePage() {
       xhr.onerror = () => {
         signal.removeEventListener("abort", handleAbort);
         reject(new HttpRequestError("Network error while uploading chunk", 0, true));
+      };
+
+      xhr.ontimeout = () => {
+        signal.removeEventListener("abort", handleAbort);
+        reject(new HttpRequestError("Chunk upload timed out", 408, true));
       };
 
       xhr.onabort = () => {
@@ -1407,27 +1495,26 @@ export default function DrivePage() {
 
   // Create folder
   const handleCreateFolder = async (folderName: string) => {
-    try {
-      const targetParentId = currentCategory === "all" ? currentFolderId : null;
-      const res = await fetch("/api/nodes/folder", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: folderName, parentId: targetParentId }),
-      });
-      const data = await res.json();
-      if (data.ok) {
-        setIsCreateFolderOpen(false);
-        if (data.folder) {
-          const folderNode = normalizeApiNode(data.folder);
-          updateDriveSnapshot((prev) =>
-            prev ? upsertNodesInSnapshot(prev, [folderNode]) : prev
-          );
-        }
-        if (currentCategory !== "all") {
-          handleSelectCategory("all");
-        }
-      }
-    } catch {}
+    const targetParentId = currentCategory === "all" ? currentFolderId : null;
+    const res = await fetch("/api/nodes/folder", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: folderName, parentId: targetParentId }),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      throw new Error(data?.error || "Failed to create folder");
+    }
+    setIsCreateFolderOpen(false);
+    if (data.folder) {
+      const folderNode = normalizeApiNode(data.folder);
+      updateDriveSnapshot((prev) =>
+        prev ? upsertNodesInSnapshot(prev, [folderNode]) : prev
+      );
+    }
+    if (currentCategory !== "all") {
+      handleSelectCategory("all");
+    }
   };
 
   // Delete / Trash
@@ -1436,43 +1523,68 @@ export default function DrivePage() {
     const targetId = deleteTargetKey;
     const isPermanent = currentCategory === "trash";
     try {
-      const res = isPermanent
-        ? await fetch(`/api/nodes/${targetId}`, { method: "DELETE" })
-        : await fetch(`/api/nodes/${targetId}/trash`, { method: "POST" });
-      if (res.ok) {
-        setIsDeleteModalOpen(false);
-        setDeleteTargetKey(null);
-        updateDriveSnapshot((prev) => {
-          if (!prev) return prev;
-          return isPermanent
-            ? deleteNodesInSnapshot(prev, [targetId])
-            : trashNodesInSnapshot(prev, [targetId]);
-        });
+      await fetchApiJson(
+        isPermanent ? `/api/nodes/${targetId}` : `/api/nodes/${targetId}/trash`,
+        { method: isPermanent ? "DELETE" : "POST" },
+        isPermanent ? "Failed to permanently delete item" : "Failed to move item to trash"
+      );
+      setIsDeleteModalOpen(false);
+      setDeleteTargetKey(null);
+      updateDriveSnapshot((prev) => {
+        if (!prev) return prev;
+        return isPermanent
+          ? deleteNodesInSnapshot(prev, [targetId])
+          : trashNodesInSnapshot(prev, [targetId]);
+      });
+      if (isPermanent) {
+        loadStats(true);
       }
-    } catch {}
+    } catch (err) {
+      alert(
+        err instanceof Error
+          ? err.message
+          : isPermanent
+          ? "Failed to permanently delete item"
+          : "Failed to move item to trash"
+      );
+      await Promise.all([loadDriveSnapshot(true), loadStats(true)]);
+    }
   };
 
   // Empty entire trash
   const handleEmptyTrash = async () => {
     try {
-      const res = await fetch("/api/trash", { method: "DELETE" });
-      const data = await res.json();
-      if (res.ok && data.ok) {
-        setIsEmptyTrashModalOpen(false);
-        updateDriveSnapshot((prev) => (prev ? emptyTrashInSnapshot(prev) : prev));
+      const data = await fetchApiJson<{
+        ok: boolean;
+        deletedCount?: number;
+        failedCount?: number;
+        partial?: boolean;
+        message?: string;
+      }>("/api/trash", { method: "DELETE" }, "Failed to empty trash");
+
+      setIsEmptyTrashModalOpen(false);
+      if (data.partial) {
+        alert(
+          data.message ||
+            "Some items could not be deleted from storage and remain queued for retry."
+        );
+        await Promise.all([loadDriveSnapshot(true), loadStats(true)]);
       } else {
-        alert(data.error || "Failed to empty trash");
+        updateDriveSnapshot((prev) => (prev ? emptyTrashInSnapshot(prev) : prev));
+        loadStats(true);
       }
-    } catch {
-      alert("Network error emptying trash");
+    } catch (err) {
+      alert(err instanceof Error ? err.message : "Network error emptying trash");
+      await Promise.all([loadDriveSnapshot(true), loadStats(true)]);
     }
   };
 
   // Toggle star
   const handleToggleStar = async (fileKey: string) => {
     const file = files.find((f) => f.id === fileKey);
-    if (!file) return;
+    if (!file || starringIds.includes(fileKey)) return;
     const nextStarred = !file.isStarred;
+    setStarringIds((prev) => [...prev, fileKey]);
     try {
       const res = await fetch(`/api/nodes/${fileKey}`, {
         method: "PATCH",
@@ -1484,33 +1596,41 @@ export default function DrivePage() {
           prev ? toggleStarInSnapshot(prev, fileKey, nextStarred) : prev
         );
       }
-    } catch {}
+    } catch {} finally {
+      setStarringIds((prev) => prev.filter((id) => id !== fileKey));
+    }
   };
 
   const handleToggleDownloadRestricted = async (file: CloudFile) => {
     if (!file.id) return;
     const nextOwn = !file.downloadRestricted;
-    try {
-      const res = await fetch(`/api/nodes/${file.id}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ downloadRestricted: nextOwn }),
-      });
-      const data = await res.json();
-      if (res.ok && data.ok) {
-        const ownVal =
-          data.node && typeof data.node.ownDownloadRestricted === "boolean"
-            ? data.node.ownDownloadRestricted
-            : nextOwn;
-        updateDriveSnapshot((prev) =>
-          prev ? setDownloadRestrictedInSnapshot(prev, file.id!, ownVal) : prev
-        );
-      } else {
-        alert(data.error || "Failed to update download restriction");
-      }
-    } catch {
-      alert("Failed to update download restriction");
-    }
+    await runWithBackgroundIndicator(
+      nextOwn ? `Restricting downloads for "${file.name}"...` : `Allowing downloads for "${file.name}"...`,
+      async () => {
+        try {
+          const res = await fetch(`/api/nodes/${file.id}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ downloadRestricted: nextOwn }),
+          });
+          const data = await res.json();
+          if (res.ok && data.ok) {
+            const ownVal =
+              data.node && typeof data.node.ownDownloadRestricted === "boolean"
+                ? data.node.ownDownloadRestricted
+                : nextOwn;
+            updateDriveSnapshot((prev) =>
+              prev ? setDownloadRestrictedInSnapshot(prev, file.id!, ownVal) : prev
+            );
+          } else {
+            alert(data.error || "Failed to update download restriction");
+          }
+        } catch {
+          alert("Failed to update download restriction");
+        }
+      },
+      `policy:${file.id}`
+    );
   };
 
   // Context Menu & Move/Copy/Rename Handlers
@@ -1534,46 +1654,60 @@ export default function DrivePage() {
   );
 
   const handleDuplicate = async (file: CloudFile) => {
-    try {
-      const res = await fetch(`/api/nodes/${file.id}/copy`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ targetParentId: file.parentId || null }),
-      });
-      const data = await res.json();
-      if (res.ok && data.ok) {
-        const rawCopied = Array.isArray(data.copiedNodes)
-          ? data.copiedNodes
-          : data.node
-          ? [data.node]
-          : [];
-        if (rawCopied.length > 0) {
-          const normalized = rawCopied.map(normalizeApiNode);
-          updateDriveSnapshot((prev) =>
-            prev ? upsertNodesInSnapshot(prev, normalized) : prev
-          );
+    if (!file.id) return;
+    await runWithBackgroundIndicator(
+      `Copying "${file.name}"...`,
+      async () => {
+        try {
+          const res = await fetch(`/api/nodes/${file.id}/copy`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ targetParentId: file.parentId || null }),
+          });
+          const data = await res.json();
+          if (res.ok && data.ok) {
+            const rawCopied = Array.isArray(data.copiedNodes)
+              ? data.copiedNodes
+              : data.node
+              ? [data.node]
+              : [];
+            if (rawCopied.length > 0) {
+              const normalized = rawCopied.map(normalizeApiNode);
+              updateDriveSnapshot((prev) =>
+                prev ? upsertNodesInSnapshot(prev, normalized) : prev
+              );
+            }
+          } else {
+            alert(data.error || "Failed to make a copy");
+          }
+        } catch {
+          alert("Failed to make a copy");
         }
-      } else {
-        alert(data.error || "Failed to make a copy");
-      }
-    } catch {
-      alert("Failed to make a copy");
-    }
+      },
+      `copy:${file.id}`
+    );
   };
 
   const handleCopyLink = async (file: CloudFile) => {
-    try {
-      const res = await fetch(`/api/nodes/${file.id}/shares`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ kind: "public", role: "viewer", allowDownload: true }),
-      });
-      const data = await res.json();
-      if (res.ok && data.share?.shareUrl) {
-        await navigator.clipboard.writeText(data.share.shareUrl);
-      }
-    } catch {}
-    setShareNode({ id: file.id!, name: file.name });
+    if (!file.id) return;
+    await runWithBackgroundIndicator(
+      `Creating share link for "${file.name}"...`,
+      async () => {
+        try {
+          const res = await fetch(`/api/nodes/${file.id}/shares`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ kind: "public", role: "viewer", allowDownload: true }),
+          });
+          const data = await res.json();
+          if (res.ok && data.share?.shareUrl) {
+            await navigator.clipboard.writeText(data.share.shareUrl).catch(() => {});
+          }
+        } catch {}
+      },
+      `link:${file.id}`
+    );
+    setShareNode({ id: file.id, name: file.name });
   };
 
   // Filtered files
@@ -1670,33 +1804,36 @@ export default function DrivePage() {
   const handleBatchDeleteConfirm = async () => {
     if (selectedIds.size === 0) return;
     const ids = Array.from(selectedIds);
+    const action = currentCategory === "trash" ? "delete" : "trash";
     try {
-      const action = currentCategory === "trash" ? "delete" : "trash";
-      const res = await fetch("/api/nodes/batch", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action, ids }),
-      });
-      const data = await res.json();
-      if (data.ok) {
-        setSelectedIds(new Set());
-        setIsBatchDeleteModalOpen(false);
-        const processedCount = typeof data.count === "number" ? data.count : ids.length;
-        if (processedCount < ids.length) {
-          await loadDriveSnapshot(true);
-        } else {
-          updateDriveSnapshot((prev) => {
-            if (!prev) return prev;
-            return action === "delete"
-              ? deleteNodesInSnapshot(prev, ids)
-              : trashNodesInSnapshot(prev, ids);
-          });
-        }
+      const data = await fetchApiJson<{ ok: boolean; count?: number }>(
+        "/api/nodes/batch",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action, ids }),
+        },
+        "Batch action failed"
+      );
+      setSelectedIds(new Set());
+      setIsBatchDeleteModalOpen(false);
+      const processedCount = typeof data.count === "number" ? data.count : ids.length;
+      if (processedCount < ids.length) {
+        await Promise.all([loadDriveSnapshot(true), loadStats(true)]);
       } else {
-        alert(data.error || "Batch action failed");
+        updateDriveSnapshot((prev) => {
+          if (!prev) return prev;
+          return action === "delete"
+            ? deleteNodesInSnapshot(prev, ids)
+            : trashNodesInSnapshot(prev, ids);
+        });
+        if (action === "delete") {
+          loadStats(true);
+        }
       }
-    } catch {
-      alert("Network error during batch deletion");
+    } catch (err) {
+      alert(err instanceof Error ? err.message : "Network error during batch deletion");
+      await Promise.all([loadDriveSnapshot(true), loadStats(true)]);
     }
   };
 
@@ -1790,6 +1927,7 @@ export default function DrivePage() {
         }}
         onToggleMobileSidebar={() => setIsMobileSidebarOpen((prev) => !prev)}
         onLogout={handleLogout}
+        isLoggingOut={isLoggingOut}
         isDark={isDark}
         onToggleTheme={handleToggleTheme}
         onOpenSettings={() => setIsSettingsOpen(true)}
@@ -1823,6 +1961,31 @@ export default function DrivePage() {
             <SectorMap onBucketAdded={() => loadStats(true)} />
           ) : (
             <>
+              {stats !== null && (stats.bucketsCount ?? 0) > 0 && (stats.activeBucketsCount ?? stats.bucketsCount ?? 0) === 0 && (
+                <div className="p-4 sm:p-5 rounded-2xl bg-gradient-to-r from-amber-500/10 via-red-500/10 to-transparent border border-amber-500/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex items-start sm:items-center gap-3">
+                    <div className="p-2.5 rounded-xl bg-amber-500/15 text-amber-500 border border-amber-500/20 shrink-0">
+                      <HardDrive className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <h3 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white">
+                        Connected Storage Buckets Are Unavailable ({stats.bucketName})
+                      </h3>
+                      <p className="text-[11px] sm:text-xs text-slate-600 dark:text-zinc-400 mt-0.5">
+                        All configured Cloudflare R2 buckets are currently offline or read-only. Open Sector Map to test &amp; reconnect your buckets before uploading.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleSelectCategory("sector-map")}
+                    className="px-4 py-2 rounded-xl bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white text-xs font-semibold shadow-md shadow-red-600/25 inline-flex items-center justify-center gap-1.5 transition-all hover:scale-[1.02] cursor-pointer shrink-0"
+                  >
+                    <span>Open Sector Map</span>
+                  </button>
+                </div>
+              )}
+
               {stats !== null && (stats.bucketsCount ?? 0) === 0 && (
                 <div className="p-4 sm:p-5 rounded-2xl bg-gradient-to-r from-red-500/10 via-rose-500/10 to-transparent border border-red-500/25 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div className="flex items-start sm:items-center gap-3">
@@ -2076,6 +2239,7 @@ export default function DrivePage() {
                             key={file.id}
                             file={file}
                             isSelected={selectedIds.has(file.id!)}
+                            isStarring={Boolean(file.id && starringIds.includes(file.id))}
                             onToggleSelect={() => handleToggleSelect(file.id!)}
                             onPreview={(f) => setPreviewFile(f)}
                             onOpenFolder={(k) => handleOpenFolder(k)}
@@ -2107,6 +2271,7 @@ export default function DrivePage() {
                             key={file.id}
                             file={file}
                             isSelected={selectedIds.has(file.id!)}
+                            isStarring={Boolean(file.id && starringIds.includes(file.id))}
                             onToggleSelect={() => handleToggleSelect(file.id!)}
                             onPreview={(f) => setPreviewFile(f)}
                             onOpenFolder={(k) => handleOpenFolder(k)}
@@ -2162,6 +2327,7 @@ export default function DrivePage() {
                           key={file.id}
                           file={file}
                           isSelected={selectedIds.has(file.id!)}
+                          isStarring={Boolean(file.id && starringIds.includes(file.id))}
                           onToggleSelect={() => handleToggleSelect(file.id!)}
                           onPreview={(f) => setPreviewFile(f)}
                           onOpenFolder={(k) => handleOpenFolder(k)}
@@ -2180,6 +2346,7 @@ export default function DrivePage() {
                           key={file.id}
                           file={file}
                           isSelected={selectedIds.has(file.id!)}
+                          isStarring={Boolean(file.id && starringIds.includes(file.id))}
                           onToggleSelect={() => handleToggleSelect(file.id!)}
                           onPreview={(f) => setPreviewFile(f)}
                           onOpenFolder={(k) => handleOpenFolder(k)}
@@ -2433,6 +2600,22 @@ export default function DrivePage() {
           }
         }}
       />
+
+      {/* Global Background Action Indicator (for async copy/policy/link tasks) */}
+      {(backgroundTasks.length > 0 || isLoggingOut) && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-5 left-1/2 -translate-x-1/2 z-[10000] px-4 py-2.5 rounded-2xl bg-white/95 dark:bg-zinc-900/95 backdrop-blur-xl border border-slate-200 dark:border-white/15 shadow-2xl flex items-center gap-2.5 text-xs font-semibold text-slate-800 dark:text-zinc-100 pointer-events-none animate-in fade-in slide-in-from-bottom-2 duration-150"
+        >
+          <Loader2 className="w-4 h-4 animate-spin text-red-500 shrink-0" />
+          <span className="truncate max-w-[280px] sm:max-w-sm">
+            {isLoggingOut
+              ? "Signing out..."
+              : backgroundTasks[backgroundTasks.length - 1]?.label}
+          </span>
+        </div>
+      )}
     </div>
   );
 }

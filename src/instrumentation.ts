@@ -2,16 +2,23 @@ declare global {
   var __voyagerIntervalsStarted: boolean | undefined;
 }
 
+const isServerlessRuntime = Boolean(
+  process.env.VERCEL ||
+    process.env.AWS_LAMBDA_FUNCTION_NAME ||
+    process.env.NETLIFY ||
+    process.env.FUNCTION_TARGET
+);
+
 export async function register() {
   if (process.env.NEXT_RUNTIME === "nodejs") {
-    try {
-      const { ensureIndexes } = await import("./lib/db");
-      await ensureIndexes();
-    } catch (err) {
-      console.error("Failed to run startup migrations:", err);
-    }
+    // Non-blocking schema index check so cold serverless/VPS containers never stall first requests
+    import("./lib/db")
+      .then(({ ensureIndexesIfNeeded }) => ensureIndexesIfNeeded())
+      .catch((err) => console.error("Failed to run startup index check:", err));
 
-    if (globalThis.__voyagerIntervalsStarted) {
+    // Never spawn unawaited setInterval loops inside serverless microVMs: pausing mid-I/O causes
+    // half-open R2 socket errors that falsely increment probe failures and mark healthy buckets offline.
+    if (isServerlessRuntime || globalThis.__voyagerIntervalsStarted) {
       return;
     }
     globalThis.__voyagerIntervalsStarted = true;

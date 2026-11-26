@@ -11,11 +11,12 @@ import {
   releaseChunkStorage,
 } from "../storage/allocator";
 import {
-  deleteChunkCopiesAndDoc,
+  deleteChunksBatch,
   deleteStoredCopyOrQueueOrphan,
   toBucketRef,
 } from "../storage/cleanup";
 import { buildActiveShareMongoFilter, isShareCurrentlyActive } from "../shares/repo";
+import { authorize } from "../authz";
 import { chunkCache } from "../stream/cache";
 import { env } from "../env";
 import { generateDek, wrapDek, unwrapDek } from "../crypto/dek";
@@ -365,40 +366,41 @@ const DELETED_SHARE_TOMBSTONE_MS = 90 * 86400 * 1000;
 
 async function purgeNodesPermanently(
   targetNodes: Array<{ _id: ObjectId; type: "file" | "folder" }>
-): Promise<number> {
-  if (targetNodes.length === 0) return 0;
+): Promise<{ deletedCount: number; failedNodeCount: number }> {
+  if (targetNodes.length === 0) return { deletedCount: 0, failedNodeCount: 0 };
 
-  // Claim target nodes atomically using cleanupLeaseUntil so concurrent purges never double-free
+  // Claim all target nodes atomically in bulk using a unique cleanupClaimId + cleanupLeaseUntil
   const nodesCol = await collections.nodes();
   const now = new Date();
   const leaseUntil = new Date(now.getTime() + 60_000);
-  const claimedNodes: Array<{ _id: ObjectId; type: "file" | "folder" }> = [];
+  const claimId = crypto.randomBytes(12).toString("hex");
+  const targetIds = targetNodes.map((n) => n._id);
 
-  for (const target of targetNodes) {
-    const claimed = await nodesCol.findOneAndUpdate(
-      {
-        _id: target._id,
-        $or: [
-          { status: { $ne: "deleting" } },
-          { cleanupLeaseUntil: { $lte: now } },
-          { cleanupLeaseUntil: { $exists: false } },
-        ],
+  await nodesCol.updateMany(
+    {
+      _id: { $in: targetIds },
+      $or: [
+        { status: { $ne: "deleting" } },
+        { cleanupLeaseUntil: { $lte: now } },
+        { cleanupLeaseUntil: { $exists: false } },
+      ],
+    },
+    {
+      $set: {
+        status: "deleting",
+        cleanupLeaseUntil: leaseUntil,
+        cleanupClaimId: claimId,
+        updatedAt: now,
       },
-      {
-        $set: {
-          status: "deleting",
-          cleanupLeaseUntil: leaseUntil,
-          updatedAt: now,
-        },
-      },
-      { returnDocument: "before", projection: { _id: 1, type: 1 } }
-    );
-    if (claimed) {
-      claimedNodes.push({ _id: claimed._id, type: claimed.type });
     }
-  }
+  );
 
-  if (claimedNodes.length === 0) return 0;
+  const claimedNodes = await nodesCol
+    .find({ _id: { $in: targetIds }, cleanupClaimId: claimId })
+    .project<Pick<NodeDoc, "_id" | "type">>({ _id: 1, type: 1 })
+    .toArray();
+
+  if (claimedNodes.length === 0) return { deletedCount: 0, failedNodeCount: 0 };
 
   const allNodeIds = claimedNodes.map((n) => n._id);
   const nodeTypeMap = new Map(claimedNodes.map((n) => [n._id.toString(), n.type]));
@@ -433,30 +435,23 @@ async function purgeNodesPermanently(
     );
   }
 
-  if (shareIds.length > 0) {
-    await shareSessionsCol.deleteMany({ shareId: { $in: shareIds } });
-    await sharesCol.deleteMany({ _id: { $in: shareIds } });
-  }
+  // 2. Clean shares, shareSessions, stars, and upload sessions in parallel
+  const [starsCol, uploadsCol, chunksCol] = await Promise.all([
+    collections.stars(),
+    collections.uploads(),
+    collections.chunks(),
+  ]);
 
-  // 2. Delete all stars
-  const starsCol = await collections.stars();
-  await starsCol.deleteMany({ nodeId: { $in: allNodeIds } });
+  await Promise.all([
+    shareIds.length > 0 ? shareSessionsCol.deleteMany({ shareId: { $in: shareIds } }) : Promise.resolve(),
+    shareIds.length > 0 ? sharesCol.deleteMany({ _id: { $in: shareIds } }) : Promise.resolve(),
+    starsCol.deleteMany({ nodeId: { $in: allNodeIds } }),
+    uploadsCol.deleteMany({ nodeId: { $in: allNodeIds } }),
+  ]);
 
-  // 3. Delete physical chunk objects and release bucket capacity safely
-  const chunksCol = await collections.chunks();
+  // 3. Batch-delete physical chunk objects and ChunkDocs across buckets & release capacity safely
   const chunks = await chunksCol.find({ fileId: { $in: allNodeIds } }).toArray();
-  const failedFileIds = new Set<string>();
-
-  for (const chunk of chunks) {
-    const res = await deleteChunkCopiesAndDoc(chunk);
-    if (!res.deleted) {
-      failedFileIds.add(chunk.fileId.toString());
-    }
-  }
-
-  // 4. Delete pending upload sessions
-  const uploadsCol = await collections.uploads();
-  await uploadsCol.deleteMany({ nodeId: { $in: allNodeIds } });
+  const { failedFileIds } = await deleteChunksBatch(chunks);
 
   // Release lease on any failed nodes so next sweep retries cleanly without starvation
   if (failedFileIds.size > 0) {
@@ -464,18 +459,21 @@ async function purgeNodesPermanently(
     await nodesCol
       .updateMany(
         { _id: { $in: failedObjIds } },
-        { $unset: { cleanupLeaseUntil: "" }, $inc: { cleanupRetryCount: 1 } }
+        {
+          $unset: { cleanupLeaseUntil: "", cleanupClaimId: "" },
+          $inc: { cleanupRetryCount: 1 },
+        }
       )
       .catch(() => {});
   }
 
-  // 5. Delete nodes whose chunks were all removed
+  // 4. Delete nodes whose chunks were all removed
   const completedNodeIds = allNodeIds.filter((id) => !failedFileIds.has(id.toString()));
   if (completedNodeIds.length === 0) {
-    return 0;
+    return { deletedCount: 0, failedNodeCount: failedFileIds.size };
   }
   const delRes = await nodesCol.deleteMany({ _id: { $in: completedNodeIds } });
-  return delRes.deletedCount;
+  return { deletedCount: delRes.deletedCount, failedNodeCount: failedFileIds.size };
 }
 
 export async function cleanupExpiredTrash(options: {
@@ -524,8 +522,8 @@ export async function cleanupExpiredTrash(options: {
     }
   }
 
-  const deletedCount = await purgeNodesPermanently(Array.from(expandedMap.values()));
-  return { scanned: expandedMap.size, deletedCount };
+  const purgeRes = await purgeNodesPermanently(Array.from(expandedMap.values()));
+  return { scanned: expandedMap.size, deletedCount: purgeRes.deletedCount };
 }
 
 export async function hardDeleteNode(
@@ -551,24 +549,55 @@ export async function hardDeleteNode(
     }
   }
 
-  const deletedCount = await purgeNodesPermanently(targetNodes);
-  return { deletedCount };
+  const purgeRes = await purgeNodesPermanently(targetNodes);
+  return { deletedCount: purgeRes.deletedCount };
 }
 
-export async function emptyTrash(ownerId: ObjectId): Promise<{ deletedCount: number }> {
+export async function emptyTrash(ownerId: ObjectId): Promise<{ deletedCount: number; failedCount: number }> {
   const nodesCol = await collections.nodes();
-  const trashedNodes = await nodesCol
-    .find({ ownerId, status: "trashed" })
-    .project({ _id: 1, type: 1 })
-    .toArray();
+  const uploadsCol = await collections.uploads();
+  const now = new Date();
 
-  if (trashedNodes.length === 0) {
-    return { deletedCount: 0 };
+  const [trashedNodes, stuckDeletingNodes] = await Promise.all([
+    nodesCol
+      .find({ ownerId, status: "trashed" })
+      .project<Pick<NodeDoc, "_id" | "type">>({ _id: 1, type: 1 })
+      .toArray(),
+    // Also recover expired-lease "deleting" nodes left over from previous interrupted deletes
+    nodesCol
+      .find({
+        ownerId,
+        status: "deleting",
+        $or: [{ cleanupLeaseUntil: { $lte: now } }, { cleanupLeaseUntil: { $exists: false } }],
+      })
+      .project<Pick<NodeDoc, "_id" | "type">>({ _id: 1, type: 1 })
+      .toArray(),
+  ]);
+
+  const activeUploadNodeIds = new Set<string>();
+  if (stuckDeletingNodes.length > 0) {
+    const stuckIds = stuckDeletingNodes.map((n) => n._id);
+    const activeUploads = await uploadsCol
+      .find({ nodeId: { $in: stuckIds }, expiresAt: { $gt: now } })
+      .project({ nodeId: 1 })
+      .toArray();
+    for (const u of activeUploads) {
+      activeUploadNodeIds.add(u.nodeId.toString());
+    }
+  }
+
+  const initialNodes = [
+    ...trashedNodes,
+    ...stuckDeletingNodes.filter((n) => !activeUploadNodeIds.has(n._id.toString())),
+  ];
+
+  if (initialNodes.length === 0) {
+    return { deletedCount: 0, failedCount: 0 };
   }
 
   const expandedMap = new Map<string, { _id: ObjectId; type: "file" | "folder" }>();
   const folderIds: ObjectId[] = [];
-  for (const n of trashedNodes) {
+  for (const n of initialNodes) {
     expandedMap.set(n._id.toString(), { _id: n._id, type: n.type });
     if (n.type === "folder") folderIds.push(n._id);
   }
@@ -582,8 +611,8 @@ export async function emptyTrash(ownerId: ObjectId): Promise<{ deletedCount: num
     }
   }
 
-  const deletedCount = await purgeNodesPermanently(Array.from(expandedMap.values()));
-  return { deletedCount };
+  const purgeRes = await purgeNodesPermanently(Array.from(expandedMap.values()));
+  return { deletedCount: purgeRes.deletedCount, failedCount: purgeRes.failedNodeCount };
 }
 
 export interface SharedNodeItem {
@@ -895,14 +924,12 @@ export async function copyNode(
       }
       throw new ConflictError("Copy naming conflict");
     } catch (err) {
-      // Roll back per chunk without ever leaving an already-deleted chunk doc to be double-freed
+      // Roll back per chunk in batch without ever leaving an already-deleted chunk doc to be double-freed
       let hasFailedDeletes = false;
-      for (const chunkId of insertedChunkIds) {
-        const cDoc = await chunksCol.findOne({ _id: chunkId });
-        if (cDoc) {
-          const res = await deleteChunkCopiesAndDoc(cDoc);
-          if (!res.deleted) hasFailedDeletes = true;
-        }
+      if (insertedChunkIds.length > 0) {
+        const insertedDocs = await chunksCol.find({ _id: { $in: insertedChunkIds } }).toArray();
+        const batchRes = await deleteChunksBatch(insertedDocs);
+        if (batchRes.failedChunkCount > 0) hasFailedDeletes = true;
       }
       if (currentChunkPending.length > 0) {
         const failedCopies: ChunkCopy[] = [];
@@ -1291,4 +1318,82 @@ export async function setNodeDownloadRestricted(
 
   const updated = await nodesCol.findOne({ _id: nodeId });
   return updated!;
+}
+
+/**
+ * Authorizes user access to a node via ownership or active share link.
+ */
+export async function authorizeNodeViewOrShareAccess(
+  user: { _id: ObjectId; role: "owner" | "admin" | "member"; email: string },
+  node: NodeDoc,
+  action: "view" | "download"
+): Promise<{ isAuthorizedViaShare: boolean; shareAllowDownload: boolean }> {
+  try {
+    authorize(
+      { type: "user", id: user._id, role: user.role, email: user.email },
+      action,
+      node
+    );
+    return { isAuthorizedViaShare: false, shareAllowDownload: true };
+  } catch (e) {
+    const sharesCol = await collections.shares();
+    const emailLower = user.email.toLowerCase();
+    const nodeIdsToCheck = [node._id, ...(node.ancestors || [])];
+    const candidateShares = await sharesCol
+      .find({
+        nodeId: { $in: nodeIdsToCheck },
+        ...buildActiveShareMongoFilter(),
+        $or: [
+          { email: emailLower },
+          { email: { $regex: new RegExp(`^${escapeRegex(emailLower)}$`, "i") } },
+          { accessedUserIds: user._id },
+        ],
+      })
+      .toArray();
+
+    const validShare = candidateShares.find((s) => isShareCurrentlyActive(s));
+    if (!validShare) {
+      throw e;
+    }
+
+    const { allowed } = await resolveShareNodeDownloadAllowed(node, validShare);
+    return { isAuthorizedViaShare: true, shareAllowDownload: allowed };
+  }
+}
+
+export async function listUserBucketsFormatted(
+  userId: ObjectId,
+  role: string,
+  showAll: boolean = false
+) {
+  const bucketsCol = await collections.buckets();
+  const isSystemAdmin = role === "admin" || role === "owner";
+  const query: Record<string, unknown> =
+    showAll && isSystemAdmin
+      ? {}
+      : {
+          $or: [
+            { ownerId: userId },
+            ...(isSystemAdmin ? [{ ownerId: { $exists: false } }, { ownerId: null }] : []),
+          ],
+        };
+
+  const buckets = await bucketsCol.find(query).sort({ createdAt: 1 }).toArray();
+  return buckets.map((b) => ({
+    id: b._id.toString(),
+    label: b.label,
+    cloudAccountId: b.cloudAccountId,
+    cloudAccountAlias: b.cloudAccountAlias,
+    bucketName: b.bucketName,
+    endpoint: b.endpoint,
+    capacityBytes: b.capacityBytes,
+    usedBytes: b.usedBytes,
+    reservedBytes: b.reservedBytes,
+    status: b.status,
+    nextSlot: b.nextSlot,
+    lastProbeAt: b.lastProbeAt,
+    lastProbeOk: b.lastProbeOk,
+    lastProbeMs: b.lastProbeMs,
+    createdAt: b.createdAt,
+  }));
 }

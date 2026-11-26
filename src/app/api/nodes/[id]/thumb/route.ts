@@ -1,39 +1,51 @@
 import { NextRequest, NextResponse } from "next/server";
 import sharp from "sharp";
 import { validateSession } from "@/lib/auth/session";
-import { authorize } from "@/lib/authz";
-import { getNodeById, isNodeDownloadRestrictedEffective } from "@/lib/nodes/repo";
-import { collections, ChunkCopy } from "@/lib/db";
+import {
+  getNodeById,
+  isNodeDownloadRestrictedEffective,
+  authorizeNodeViewOrShareAccess,
+} from "@/lib/nodes/repo";
+import { collections, ChunkCopy, BucketDoc } from "@/lib/db";
 import { unwrapDek } from "@/lib/crypto/dek";
 import { decryptChunk, encryptChunk } from "@/lib/crypto/chunkcrypt";
 import { getChunkStore } from "@/lib/storage";
 import { reserveChunkStorage, commitChunkStorage, releaseChunkStorage } from "@/lib/storage/allocator";
 import { deleteChunkCopiesAndDoc, deleteStoredCopyOrQueueOrphan, isMissingObjectError, toBucketRef } from "@/lib/storage/cleanup";
+import { chunkCache } from "@/lib/stream/cache";
 import { errorResponse, UnauthorizedError, NotFoundError, ForbiddenError } from "@/lib/http";
 import crypto from "crypto";
 import { ObjectId } from "mongodb";
+
+export const maxDuration = 60;
+export const dynamic = "force-dynamic";
 
 export async function GET(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    const auth = await validateSession(req);
+    const auth = await validateSession(req, { touchMinIntervalMs: 30_000 });
     if (!auth) throw new UnauthorizedError("Not authenticated");
 
     const { id } = await params;
+    if (!ObjectId.isValid(id)) {
+      throw new NotFoundError("File not found");
+    }
     const node = await getNodeById(id);
     if (!node || node.type !== "file" || node.status !== "ready") {
       throw new NotFoundError("File not found");
     }
 
-    authorize(
-      { type: "user", id: auth.user._id, role: auth.user.role, email: auth.user.email },
-      "view",
-      node
+    const { isAuthorizedViaShare, shareAllowDownload } = await authorizeNodeViewOrShareAccess(
+      auth.user,
+      node,
+      "view"
     );
 
-    const isRestricted = await isNodeDownloadRestrictedEffective(node);
+    const isRestricted = isAuthorizedViaShare
+      ? !shareAllowDownload
+      : await isNodeDownloadRestrictedEffective(node);
     if (isRestricted) {
       const mode = req.headers.get("sec-fetch-mode");
       const dest = req.headers.get("sec-fetch-dest");
@@ -58,9 +70,35 @@ export async function GET(
       throw new NotFoundError("Thumbnail not available for non-image file");
     }
 
+    const thumbCacheHeaders = {
+      "Content-Type": "image/webp",
+      "Cache-Control": isRestricted
+        ? "private, no-store, no-cache, must-revalidate, max-age=0"
+        : "private, max-age=86400",
+      "Cross-Origin-Resource-Policy": "same-origin",
+      "X-Content-Type-Options": "nosniff",
+    };
+
+    const thumbCacheKey = `${node._id.toString()}:thumb`;
+    const cachedThumb = chunkCache.get(thumbCacheKey);
+    if (cachedThumb) {
+      return new NextResponse(new Uint8Array(cachedThumb), {
+        status: 200,
+        headers: thumbCacheHeaders,
+      });
+    }
+
     const chunksCol = await collections.chunks();
     const store = getChunkStore();
     const bucketsCol = await collections.buckets();
+    const bucketCache = new Map<string, BucketDoc | null>();
+    const getBucketCached = async (bucketId: ObjectId): Promise<BucketDoc | null> => {
+      const key = bucketId.toString();
+      if (bucketCache.has(key)) return bucketCache.get(key) || null;
+      const b = await bucketsCol.findOne({ _id: bucketId });
+      bucketCache.set(key, b);
+      return b;
+    };
 
     // Check if thumbnail chunk already exists across any readable copy
     const existingThumbChunk = await chunksCol.findOne({ fileId: node._id, kind: "thumb" });
@@ -77,21 +115,15 @@ export async function GET(
     if (existingThumbChunk && existingThumbChunk.copies.length > 0) {
       let staleMissing = true;
       for (const copy of existingThumbChunk.copies) {
-        const bucket = await bucketsCol.findOne({ _id: copy.bucketId });
+        const bucket = await getBucketCached(copy.bucketId);
         if (!bucket) continue;
         try {
           const storedCipher = await store.get(toBucketRef(bucket), copy.objectKey);
           const plainThumb = decryptChunk(dek, node._id.toString(), 0, 1, storedCipher);
+          chunkCache.set(thumbCacheKey, plainThumb);
           return new NextResponse(new Uint8Array(plainThumb), {
             status: 200,
-            headers: {
-              "Content-Type": "image/webp",
-              "Cache-Control": isRestricted
-                ? "private, no-store, no-cache, must-revalidate, max-age=0"
-                : "private, max-age=86400",
-              "Cross-Origin-Resource-Policy": "same-origin",
-              "X-Content-Type-Options": "nosniff",
-            },
+            headers: thumbCacheHeaders,
           });
         } catch (thumbReadErr) {
           if (!isMissingObjectError(thumbReadErr)) {
@@ -104,22 +136,49 @@ export async function GET(
       }
     }
 
-    // Generate thumbnail on-demand: read chunk 0 from any readable copy
+    // Generate thumbnail on-demand: read chunk 0 (prefer non-offline, fallback to any readable bucket)
     const dataChunk0 = await chunksCol.findOne({ fileId: node._id, kind: "data", index: 0 });
     if (!dataChunk0 || dataChunk0.copies.length === 0) {
       throw new NotFoundError("Original image chunk not found");
     }
 
     let cipher0: Buffer | null = null;
+    let lastErr: unknown = null;
+    const attemptedThumbSources = new Set<string>();
+
     for (const c of dataChunk0.copies) {
-      const b = await bucketsCol.findOne({ _id: c.bucketId });
+      if (c.state === "corrupt" || c.state === "missing") continue;
+      const b = await getBucketCached(c.bucketId);
       if (!b || b.status === "offline") continue;
+      attemptedThumbSources.add(`${b._id.toString()}:${c.objectKey}`);
       try {
         cipher0 = await store.get(toBucketRef(b), c.objectKey);
         break;
-      } catch {}
+      } catch (err) {
+        lastErr = err;
+      }
     }
-    if (!cipher0) throw new NotFoundError("Bucket not found");
+
+    if (!cipher0) {
+      for (const c of dataChunk0.copies) {
+        const b = await getBucketCached(c.bucketId);
+        if (!b) continue;
+        const attemptKey = `${b._id.toString()}:${c.objectKey}`;
+        if (attemptedThumbSources.has(attemptKey)) continue;
+        attemptedThumbSources.add(attemptKey);
+        try {
+          cipher0 = await store.get(toBucketRef(b), c.objectKey);
+          break;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+    }
+
+    if (!cipher0) {
+      if (lastErr) throw lastErr;
+      throw new NotFoundError("Bucket not found");
+    }
 
     const plain0 = decryptChunk(dek, node._id.toString(), 0, node.chunkCount, cipher0);
 
@@ -249,16 +308,11 @@ export async function GET(
       }
     }
 
+    chunkCache.set(thumbCacheKey, thumbBuffer);
+
     return new NextResponse(new Uint8Array(thumbBuffer), {
       status: 200,
-      headers: {
-        "Content-Type": "image/webp",
-        "Cache-Control": isRestricted
-          ? "private, no-store, no-cache, must-revalidate, max-age=0"
-          : "private, max-age=86400",
-        "X-Content-Type-Options": "nosniff",
-        ...(isRestricted ? { "Cross-Origin-Resource-Policy": "same-origin" } : {}),
-      },
+      headers: thumbCacheHeaders,
     });
   } catch (err) {
     return errorResponse(err);

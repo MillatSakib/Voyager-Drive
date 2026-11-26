@@ -20,6 +20,9 @@ export async function GET(
     if (!auth) throw new UnauthorizedError("Not authenticated");
 
     const { id } = await params;
+    if (!ObjectId.isValid(id)) {
+      throw new NotFoundError("Item not found");
+    }
     const nodeId = new ObjectId(id);
     const node = await getNodeById(nodeId);
     if (!node || !node.ownerId.equals(auth.user._id)) {

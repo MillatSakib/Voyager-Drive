@@ -2,7 +2,7 @@
 
 import React, { useState } from "react";
 import { useParams, useRouter } from "next/navigation";
-import { Mail, KeyRound, User, ArrowRight } from "lucide-react";
+import { Mail, KeyRound, User, ArrowRight, Loader2 } from "lucide-react";
 
 export default function AcceptInvitePage() {
   const params = useParams();
@@ -106,9 +106,16 @@ export default function AcceptInvitePage() {
           <button
             type="submit"
             disabled={loading}
-            className="w-full py-3 bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white rounded-xl text-xs font-semibold shadow-lg shadow-red-600/30 transition-all hover:scale-[1.02] disabled:opacity-50 mt-2 cursor-pointer"
+            className="w-full py-3 bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white rounded-xl text-xs font-semibold shadow-lg shadow-red-600/30 transition-all hover:scale-[1.02] disabled:opacity-50 mt-2 inline-flex items-center justify-center gap-2 cursor-pointer"
           >
-            {loading ? "Joining..." : "Accept & Go to Drive"}
+            {loading ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" />
+                <span>Joining...</span>
+              </>
+            ) : (
+              <span>Accept &amp; Go to Drive</span>
+            )}
           </button>
         </form>
       </div>

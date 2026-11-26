@@ -1,7 +1,6 @@
 import { NextRequest } from "next/server";
 import { z } from "zod";
-import { ObjectId } from "mongodb";
-import { collections } from "@/lib/db";
+import { collections, requireObjectId } from "@/lib/db";
 import { validateSession } from "@/lib/auth/session";
 import { logAudit } from "@/lib/audit";
 import { okResponse, errorResponse, UnauthorizedError, NotFoundError } from "@/lib/http";
@@ -21,7 +20,7 @@ export async function PATCH(
     if (!auth) throw new UnauthorizedError("Not authenticated");
 
     const { id } = await params;
-    const shareId = new ObjectId(id);
+    const shareId = requireObjectId(id, () => new NotFoundError("Share not found"));
 
     const sharesCol = await collections.shares();
     const share = await sharesCol.findOne({ _id: shareId, ownerId: auth.user._id });
@@ -35,7 +34,9 @@ export async function PATCH(
     if (allowDownload !== undefined) update.allowDownload = allowDownload;
     if (expiresAt !== undefined) update.expiresAt = expiresAt ? new Date(expiresAt) : null;
 
-    await sharesCol.updateOne({ _id: shareId }, { $set: update });
+    if (Object.keys(update).length > 0) {
+      await sharesCol.updateOne({ _id: shareId }, { $set: update });
+    }
 
     return okResponse({ message: "Share updated successfully" });
   } catch (err) {
@@ -52,7 +53,7 @@ export async function DELETE(
     if (!auth) throw new UnauthorizedError("Not authenticated");
 
     const { id } = await params;
-    const shareId = new ObjectId(id);
+    const shareId = requireObjectId(id, () => new NotFoundError("Share not found"));
 
     const sharesCol = await collections.shares();
     const share = await sharesCol.findOne({ _id: shareId, ownerId: auth.user._id });

@@ -19,12 +19,13 @@ import {
   ShieldAlert,
   Eye,
   ChevronRight,
+  Loader2,
 } from "lucide-react";
 import { CloudFile } from "@/lib/types";
 import { formatDate, downloadFile } from "@/lib/utils";
 import { isPdfFile } from "@/lib/pdfjs";
 import { PdfThumbnail } from "./media/PdfThumbnail";
-import { useProtectedStreamUrl } from "@/lib/useProtectedStreamUrl";
+import { getCardPreviewConfig, useProtectedStreamUrl } from "@/lib/useProtectedStreamUrl";
 
 interface FileCardProps {
   file: CloudFile;
@@ -34,6 +35,7 @@ interface FileCardProps {
   onToggleStar?: (key: string) => void;
   onCopyLink?: (file: CloudFile) => void;
   isSelected?: boolean;
+  isStarring?: boolean;
   onToggleSelect?: (key: string) => void;
   onContextMenu?: (e: React.MouseEvent, file: CloudFile) => void;
   readOnly?: boolean;
@@ -47,22 +49,27 @@ export const FileCard: React.FC<FileCardProps> = ({
   onToggleStar,
   onCopyLink,
   isSelected = false,
+  isStarring = false,
   onToggleSelect,
   onContextMenu,
   readOnly = false,
 }) => {
   const [imgError, setImgError] = useState(false);
-  const [videoError, setVideoError] = useState(false);
   const [pdfThumbError, setPdfThumbError] = useState(false);
-  const previewSrc = file.previewUrl || (file.id ? `/api/nodes/${file.id}/content?disposition=inline` : undefined);
-  const isImage = file.category === "image" || /\.(png|jpe?g|gif|webp|svg|bmp|ico|cur|tiff?|avif|apng|heic|heif)$/i.test(file.name);
+  const {
+    previewSrc,
+    isImage,
+    isRestricted,
+    directThumbSrc,
+    requiresStreamTicketForCardImg,
+  } = getCardPreviewConfig(file);
   const isPdf = isPdfFile(file.name, file.contentType);
-  const isRestricted = Boolean(file.downloadRestricted || file.allowDownload === false);
-  const { resolvedSrc: resolvedImgSrc } = useProtectedStreamUrl({
+  const { resolvedSrc: resolvedFallbackImgSrc } = useProtectedStreamUrl({
     src: previewSrc || "",
     allowDownload: !isRestricted,
-    enabled: Boolean(previewSrc && isImage && !imgError),
+    enabled: Boolean(requiresStreamTicketForCardImg && !imgError),
   });
+  const cardImgSrc = directThumbSrc || resolvedFallbackImgSrc;
 
   const getCategoryDetails = (category: string) => {
     switch (category) {
@@ -206,22 +213,28 @@ export const FileCard: React.FC<FileCardProps> = ({
           {!readOnly ? (
             <>
               <button
+                type="button"
+                disabled={isStarring}
                 onClick={(e) => {
                   e.stopPropagation();
                   onToggleStar?.(file.key);
                 }}
-                className={`p-1.5 rounded-lg hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-colors cursor-pointer ${
+                className={`p-1.5 rounded-lg hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-colors disabled:opacity-60 cursor-pointer ${
                   file.isStarred
                     ? "text-amber-500 dark:text-amber-400"
                     : "text-slate-400 hover:text-amber-500"
                 }`}
-                title="Star folder"
+                title={isStarring ? "Updating star..." : "Star folder"}
               >
-                <Star
-                  className={`w-3.5 h-3.5 ${
-                    file.isStarred ? "fill-amber-400" : ""
-                  }`}
-                />
+                {isStarring ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-500" />
+                ) : (
+                  <Star
+                    className={`w-3.5 h-3.5 ${
+                      file.isStarred ? "fill-amber-400" : ""
+                    }`}
+                  />
+                )}
               </button>
               <button
                 onClick={(e) => {
@@ -327,22 +340,28 @@ export const FileCard: React.FC<FileCardProps> = ({
           ) : null}
           {!readOnly && (
             <button
+              type="button"
+              disabled={isStarring}
               onClick={(e) => {
                 e.stopPropagation();
                 onToggleStar?.(file.key);
               }}
-              className={`p-1.5 rounded-lg hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-colors cursor-pointer ${
+              className={`p-1.5 rounded-lg hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-colors disabled:opacity-60 cursor-pointer ${
                 file.isStarred
                   ? "text-amber-500 dark:text-amber-400"
                   : "text-slate-400 hover:text-amber-500"
               }`}
-              title="Star file"
+              title={isStarring ? "Updating star..." : "Star file"}
             >
-              <Star
-                className={`w-3.5 h-3.5 ${
-                  file.isStarred ? "fill-amber-400" : ""
-                }`}
-              />
+              {isStarring ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-500" />
+              ) : (
+                <Star
+                  className={`w-3.5 h-3.5 ${
+                    file.isStarred ? "fill-amber-400" : ""
+                  }`}
+                />
+              )}
             </button>
           )}
         </div>
@@ -350,33 +369,18 @@ export const FileCard: React.FC<FileCardProps> = ({
 
       {/* Middle row: Thumbnail preview or clean icon */}
       <div className="relative w-full h-32 rounded-xl bg-slate-100 dark:bg-black/40 border border-black/[0.05] dark:border-white/[0.06] flex items-center justify-center overflow-hidden mb-2.5">
-        {isImage && resolvedImgSrc && !imgError ? (
+        {isImage && cardImgSrc && !imgError ? (
           // eslint-disable-next-line @next/next/no-img-element
           <img
-            src={resolvedImgSrc}
+            src={cardImgSrc}
             alt={file.name}
             draggable={!isRestricted}
             onContextMenu={isRestricted ? (e) => e.preventDefault() : undefined}
             className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105"
             loading="lazy"
+            decoding="async"
             onError={() => setImgError(true)}
           />
-        ) : file.category === "video" && previewSrc && !videoError && !isRestricted ? (
-          <div className="relative w-full h-full flex items-center justify-center overflow-hidden bg-black">
-            <video
-              src={`${previewSrc}#t=0.5`}
-              preload="metadata"
-              muted
-              playsInline
-              className="w-full h-full object-cover pointer-events-none transition-transform duration-300 group-hover:scale-105"
-              onError={() => setVideoError(true)}
-            />
-            <div className="absolute inset-0 flex items-center justify-center bg-black/25 pointer-events-none">
-              <div className="w-8 h-8 rounded-full bg-black/60 backdrop-blur-md flex items-center justify-center text-white border border-white/20 shadow-md group-hover:scale-110 group-hover:bg-red-600 transition-all">
-                <Play className="w-3.5 h-3.5 fill-white ml-0.5" />
-              </div>
-            </div>
-          </div>
         ) : file.category === "video" ? (
           <div className="relative w-full h-full flex flex-col items-center justify-center gap-1.5 bg-gradient-to-br from-slate-900 to-black">
             <div className="w-10 h-10 rounded-full bg-red-600/20 border border-red-500/30 flex items-center justify-center text-red-500 shadow-inner group-hover:scale-110 group-hover:bg-red-600 group-hover:text-white transition-all">
