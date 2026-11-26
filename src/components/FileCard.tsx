@@ -150,7 +150,7 @@ export const FileCard: React.FC<FileCardProps> = ({
     }
   };
 
-  // Google Drive Style Folder Horizontal Pill
+  // Google Drive Style Folder Card (full-width title row + compact footer bar)
   if (file.isFolder) {
     return (
       <div
@@ -164,54 +164,70 @@ export const FileCard: React.FC<FileCardProps> = ({
               }
             : undefined
         }
-        className={`group relative flex items-center justify-between rounded-2xl px-3.5 py-3 transition-colors duration-150 cursor-pointer overflow-hidden shadow-sm select-none ${
+        className={`group relative flex flex-col justify-between rounded-2xl px-3.5 py-3 transition-colors duration-150 cursor-pointer overflow-hidden shadow-sm select-none ${
           isSelected
             ? "bg-red-500/10 dark:bg-red-500/20 border-2 border-red-500 shadow-md shadow-red-500/10"
             : "bg-[#f0f4f9] hover:bg-[#e2e7ef] dark:bg-[#1e1f20] dark:hover:bg-[#282a2d] border border-slate-200/80 hover:border-slate-300 dark:border-white/[0.08] dark:hover:border-white/20"
         }`}
       >
-        <div className="flex items-center gap-2.5 min-w-0 pr-2">
-          {/* Checkbox for selection */}
-          {!readOnly && (
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onToggleSelect?.(file.key);
-              }}
-              className={`w-4 h-4 rounded-md border flex items-center justify-center transition-all cursor-pointer shrink-0 ${
-                isSelected
-                  ? "bg-red-600 border-red-600 text-white shadow-sm"
-                  : "border-slate-400 dark:border-white/30 bg-white/90 dark:bg-black/60 hover:border-red-500 opacity-0 group-hover:opacity-100"
-              }`}
-              title={isSelected ? "Deselect folder" : "Select folder"}
-            >
-              {isSelected && <Check className="w-3 h-3 stroke-[3]" />}
-            </button>
-          )}
-
+        <div className="flex items-center gap-2.5 min-w-0">
           <div className="p-1.5 rounded-lg bg-red-500/10 text-red-500 shrink-0">
             <Folder className="w-5 h-5 fill-red-500/20" />
           </div>
           <span
-            className="text-xs sm:text-sm font-medium text-slate-800 dark:text-slate-200 truncate"
+            className="flex-1 min-w-0 text-xs sm:text-sm font-semibold text-slate-800 dark:text-slate-100 truncate"
             title={file.name}
           >
             {file.name}
           </span>
+          {readOnly && (
+            <div className="flex items-center gap-1 shrink-0">
+              {file.downloadRestricted && (
+                <span
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-rose-500/10 text-rose-600 dark:text-rose-400 border border-rose-500/20 text-[10px] font-semibold"
+                  title="Download restricted for folder and contents"
+                >
+                  <ShieldAlert className="w-3 h-3" />
+                </span>
+              )}
+              <ChevronRight className="w-4 h-4 text-slate-400 group-hover:text-red-500 group-hover:translate-x-0.5 transition-all" />
+            </div>
+          )}
         </div>
 
-        <div className="flex items-center gap-1 shrink-0">
-          {file.downloadRestricted && (
-            <span
-              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-rose-500/10 text-rose-600 dark:text-rose-400 border border-rose-500/20 text-[10px] font-semibold"
-              title="Download restricted for folder and contents"
-            >
-              <ShieldAlert className="w-3 h-3" />
-            </span>
-          )}
-          {!readOnly ? (
-            <>
+        {!readOnly && (
+          <div className="mt-2.5 pt-2 border-t border-black/[0.06] dark:border-white/[0.06] flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleSelect?.(file.key);
+                }}
+                className={`w-4 h-4 rounded-md border flex items-center justify-center transition-all cursor-pointer shrink-0 ${
+                  isSelected
+                    ? "bg-red-600 border-red-600 text-white shadow-sm"
+                    : "border-slate-400 dark:border-white/30 bg-white/90 dark:bg-black/60 hover:border-red-500 opacity-60 group-hover:opacity-100"
+                }`}
+                title={isSelected ? "Deselect folder" : "Select folder"}
+              >
+                {isSelected && <Check className="w-3 h-3 stroke-[3]" />}
+              </button>
+              {file.downloadRestricted ? (
+                <span
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-rose-500/10 text-rose-600 dark:text-rose-400 border border-rose-500/20 text-[10px] font-semibold"
+                  title="Download restricted for folder and contents"
+                >
+                  <ShieldAlert className="w-3 h-3" />
+                </span>
+              ) : (
+                <span className="text-[11px] text-slate-500 dark:text-zinc-400 font-medium truncate">
+                  Folder
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-0.5 shrink-0">
               <button
                 type="button"
                 disabled={isStarring}
@@ -237,6 +253,7 @@ export const FileCard: React.FC<FileCardProps> = ({
                 )}
               </button>
               <button
+                type="button"
                 onClick={(e) => {
                   e.stopPropagation();
                   onCopyLink?.(file);
@@ -248,6 +265,7 @@ export const FileCard: React.FC<FileCardProps> = ({
               </button>
               {!file.isSharedWithMe && (
                 <button
+                  type="button"
                   onClick={(e) => {
                     e.stopPropagation();
                     onDelete?.(file.key);
@@ -258,11 +276,9 @@ export const FileCard: React.FC<FileCardProps> = ({
                   <Trash2 className="w-3.5 h-3.5" />
                 </button>
               )}
-            </>
-          ) : (
-            <ChevronRight className="w-4 h-4 text-slate-400 group-hover:text-red-500 group-hover:translate-x-0.5 transition-all" />
-          )}
-        </div>
+            </div>
+          </div>
+        )}
       </div>
     );
   }
@@ -417,9 +433,11 @@ export const FileCard: React.FC<FileCardProps> = ({
         >
           {file.name}
         </h3>
-        <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 mt-1">
-          <span className="font-mono">{file.sizeFormatted}</span>
-          <span>{formatDate(file.lastModified)}</span>
+        <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+          <span className="font-mono whitespace-nowrap shrink-0">{file.sizeFormatted}</span>
+          <span className="truncate text-right" title={formatDate(file.lastModified)}>
+            {formatDate(file.lastModified)}
+          </span>
         </div>
         {file.isSharedWithMe && (
           <div className="mt-1.5 flex items-center justify-between text-[10px] bg-red-500/10 dark:bg-red-500/15 border border-red-500/20 px-2 py-0.5 rounded-lg">
