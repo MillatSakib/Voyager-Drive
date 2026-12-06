@@ -5,47 +5,17 @@ import {
   getNodeById,
   isNodeDownloadRestrictedEffective,
   authorizeNodeViewOrShareAccess,
+  incrementFileTransferStat,
 } from "@/lib/nodes/repo";
 import { parseRange } from "@/lib/stream/range";
 import { createContentStream } from "@/lib/stream/engine";
 import { enforceRestrictedInlineMediaGuard } from "@/lib/stream/protect";
+import { resolveContentServingPolicy } from "@/lib/stream/contentPolicy";
 import { logAudit } from "@/lib/audit";
 import { errorResponse, UnauthorizedError, NotFoundError, ForbiddenError } from "@/lib/http";
-import { getMimeTypeFromFilename } from "@/lib/utils";
 
 export const maxDuration = 60;
 export const dynamic = "force-dynamic";
-
-const INLINE_ALLOWED_MIMES = new Set([
-  "image/png",
-  "image/jpeg",
-  "image/gif",
-  "image/webp",
-  "image/avif",
-  "image/svg+xml",
-  "image/bmp",
-  "image/x-icon",
-  "image/vnd.microsoft.icon",
-  "image/ico",
-  "image/tiff",
-  "image/apng",
-  "image/heic",
-  "image/heif",
-  "video/mp4",
-  "video/webm",
-  "audio/mpeg",
-  "audio/mp4",
-  "audio/aac",
-  "audio/ogg",
-  "audio/opus",
-  "audio/wav",
-  "audio/flac",
-  "application/pdf",
-  "text/plain",
-  "text/markdown",
-  "text/csv",
-  "application/json",
-]);
 
 function formatContentDisposition(filename: string, disposition: "inline" | "attachment"): string {
   const safeAscii = filename.replace(/[^a-zA-Z0-9._-]/g, "_");
@@ -94,32 +64,14 @@ async function handleFileServing(
       dispositionParam === "attachment" ? "download" : "view"
     );
 
-    // MIME safety check
-    let effectiveMime = node.mime;
-    if (!effectiveMime || effectiveMime === "application/octet-stream") {
-      effectiveMime = getMimeTypeFromFilename(node.name, node.mime);
-    }
-    let effectiveDisposition: "inline" | "attachment" = "inline";
-    const isAllowedInline = INLINE_ALLOWED_MIMES.has(effectiveMime) || effectiveMime.startsWith("image/");
-
-    if (dispositionParam === "attachment" || !isAllowedInline) {
-      effectiveDisposition = "attachment";
-      if (!isAllowedInline) {
-        effectiveMime = "application/octet-stream";
-      }
-    }
-
-    // Never render HTML or executable web scripts inline in app origin to prevent XSS
-    if (
-      node.name.toLowerCase().endsWith(".html") ||
-      node.name.toLowerCase().endsWith(".htm") ||
-      node.name.toLowerCase().endsWith(".xhtml") ||
-      effectiveMime === "text/html" ||
-      effectiveMime === "application/xhtml+xml"
-    ) {
-      effectiveDisposition = "attachment";
-      effectiveMime = "application/octet-stream";
-    }
+    const { effectiveMime, effectiveDisposition, csp } = resolveContentServingPolicy({
+      filename: node.name,
+      storedMime: node.mime,
+      dispositionParam,
+      isSourcePreviewRequest: req.headers.get("x-voyager-preview") === "text",
+      secFetchMode: req.headers.get("sec-fetch-mode"),
+      secFetchDest: req.headers.get("sec-fetch-dest"),
+    });
 
     const isDownloadRestricted = isAuthorizedViaShare
       ? !shareAllowDownload
@@ -160,26 +112,35 @@ async function handleFileServing(
     headers.set("Cross-Origin-Resource-Policy", "same-origin");
     headers.set("Accept-Ranges", "bytes");
     headers.set("X-File-Size", node.size.toString());
+    headers.set("Content-Security-Policy", csp);
 
-    // Safe sandbox CSP (SVG and other media sandboxed; PDF viewer requires frame-ancestors 'self')
-    if (effectiveMime === "image/svg+xml") {
-      headers.set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline' data:; img-src data:; sandbox");
-    } else if (effectiveMime === "application/pdf") {
-      headers.set(
-        "Content-Security-Policy",
-        "default-src 'self' blob: data:; object-src 'self' blob: data:; frame-src 'self' blob: data:; frame-ancestors 'self';"
-      );
-    } else {
-      headers.set("Content-Security-Policy", "sandbox; default-src 'none'");
-    }
+    const parsedRange = parseRange(rangeHeader, node.size);
+    const shouldRecordDownload =
+      !isHead && dispositionParam === "attachment" && (!parsedRange || parsedRange.start === 0);
+
+    const recordDownload = async () => {
+      if (!shouldRecordDownload) return;
+      const stats = await incrementFileTransferStat(node._id, "download");
+      if (stats) {
+        headers.set("X-Download-Count", String(stats.downloadCount));
+      }
+      await logAudit({
+        actor: { type: "user", id: auth.user._id.toString(), email: auth.user.email },
+        action: "download",
+        nodeId: node._id,
+        outcome: "ok",
+        meta: { name: node.name, size: node.size },
+      });
+    };
 
     // 0-byte file edge-case
     if (node.size === 0) {
       headers.set("Content-Length", "0");
+      if (!isHead) {
+        await recordDownload();
+      }
       return new NextResponse(isHead ? null : new Uint8Array(0), { status: 200, headers });
     }
-
-    const parsedRange = parseRange(rangeHeader, node.size);
 
     if (parsedRange) {
       const start = parsedRange.start;
@@ -202,6 +163,8 @@ async function handleFileServing(
         signal: req.signal,
       });
 
+      await recordDownload();
+
       return new NextResponse(stream, { status: 206, headers });
     }
 
@@ -219,14 +182,7 @@ async function handleFileServing(
       signal: req.signal,
     });
 
-    // Audit log
-    await logAudit({
-      actor: { type: "user", id: auth.user._id.toString(), email: auth.user.email },
-      action: effectiveDisposition === "attachment" ? "download" : "view",
-      nodeId: node._id,
-      outcome: "ok",
-      meta: { name: node.name, size: node.size },
-    });
+    await recordDownload();
 
     return new NextResponse(stream, { status: 200, headers });
   } catch (err) {

@@ -92,11 +92,132 @@ export function createSpeedTracker(options?: {
   };
 }
 
+const CODE_FILE_EXTENSIONS = new Set([
+  // Notebooks & literate programming
+  'ipynb', 'rmd', 'qmd',
+  // Python
+  'py', 'pyw', 'pyi', 'pyx', 'pxd', 'pxi',
+  // JS / TS / Web
+  'js', 'mjs', 'cjs', 'ts', 'mts', 'cts', 'jsx', 'tsx',
+  'html', 'htm', 'xhtml', 'css', 'scss', 'sass', 'less', 'styl',
+  'vue', 'svelte', 'astro', 'json', 'jsonc', 'json5', 'jsonl', 'ndjson', 'map', 'wat',
+  // C / C++ / C# / Systems / GPU shaders / HDL
+  'c', 'h', 'cc', 'cpp', 'cxx', 'c++', 'hpp', 'hh', 'hxx', 'h++',
+  'cs', 'csx', 'm', 'mm', 'zig', 'nim', 'v', 'sv', 'svh', 'vhd', 'vhdl',
+  'd', 'asm', 's', 'nasm', 'cu', 'cuh', 'wgsl', 'hlsl', 'glsl', 'vert', 'frag', 'comp', 'geom',
+  // JVM / BEAM / Functional / Mobile
+  'java', 'kt', 'kts', 'scala', 'sc', 'groovy', 'gradle', 'clj', 'cljs', 'cljc', 'edn',
+  'fs', 'fsi', 'fsx', 'vb', 'vbs', 'go', 'mod', 'sum', 'rs', 'swift', 'dart',
+  'rb', 'erb', 'rake', 'gemspec', 'php', 'phtml', 'pl', 'pm', 'pod',
+  'lua', 'r', 'jl', 'ex', 'exs', 'erl', 'hrl', 'hs', 'lhs', 'ml', 'mli', 're', 'rei', 'elm', 'purs',
+  'rkt', 'scm', 'lisp', 'cl', 'el', 'tcl', 'awk', 'sed', 'f', 'f90', 'f95', 'f03', 'for', 'pas', 'cob', 'cbl', 'ada', 'adb', 'ads',
+  // Shell & Scripting
+  'sh', 'bash', 'zsh', 'fish', 'ksh', 'csh', 'tcsh', 'ps1', 'psm1', 'psd1', 'bat', 'cmd', 'nu', 'xsh',
+  // Query / API / Schema / Contracts
+  'sql', 'psql', 'mysql', 'prisma', 'graphql', 'gql', 'proto', 'avsc', 'thrift', 'fbs',
+  // Config / IaC / Build / Docs-as-code / Logs
+  'yaml', 'yml', 'toml', 'ini', 'cfg', 'conf', 'cnf', 'properties', 'env', 'dotenv',
+  'editorconfig', 'gitignore', 'gitattributes', 'gitmodules', 'dockerignore', 'npmignore',
+  'npmrc', 'yarnrc', 'nvmrc', 'eslintrc', 'prettierrc', 'babelrc', 'browserslistrc',
+  'dockerfile', 'containerfile', 'tf', 'tfvars', 'hcl', 'nix', 'cmake', 'mk', 'mak', 'meson', 'bzl', 'star',
+  'xml', 'xsl', 'xslt', 'xsd', 'dtd', 'plist', 'pom', 'csproj', 'vbproj', 'fsproj', 'sln',
+  'mdx', 'markdown', 'tex', 'bib', 'sty', 'cls', 'rst', 'adoc', 'org', 'wiki', 'diff', 'patch',
+  'sol', 'vy', 'move', 'cairo', 'lock', 'tsv', 'log',
+]);
+
+const CODE_SPECIAL_BASENAMES = new Set([
+  'dockerfile', 'containerfile', 'makefile', 'gnumakefile', 'cmakelists.txt',
+  'procfile', 'rakefile', 'gemfile', 'podfile', 'fastfile', 'appfile', 'brewfile',
+  'vagrantfile', 'jenkinsfile', 'justfile', 'taskfile',
+  '.env', '.env.local', '.env.example', '.env.development', '.env.production', '.env.test', '.env.staging',
+  '.gitignore', '.gitattributes', '.gitmodules', '.dockerignore', '.npmignore', '.npmrc', '.yarnrc', '.nvmrc',
+  '.editorconfig', '.eslintrc', '.prettierrc', '.babelrc', 'license', 'readme', 'changelog', 'authors', 'contributors', 'codeowners',
+]);
+
+const KNOWN_BINARY_EXTENSIONS = new Set([
+  'zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'xz', 'zst', 'lz4', 'cab', 'iso', 'img', 'dmg', 'vhd', 'vhdx',
+  'exe', 'dll', 'so', 'dylib', 'msi', 'deb', 'rpm', 'apk', 'ipa', 'appimage', 'bin', 'dat', 'o', 'a', 'lib', 'obj', 'class', 'pyc', 'pyo', 'pyd', 'wasm',
+  'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'odt', 'ods', 'odp', 'pages', 'numbers', 'key', 'epub', 'mobi',
+  'sqlite', 'sqlite3', 'db', 'mdb', 'accdb', 'parquet', 'orc', 'feather', 'arrow', 'onnx', 'pt', 'pth', 'safetensors', 'h5', 'hdf5', 'pkl', 'pickle', 'npy', 'npz',
+  'ttf', 'otf', 'woff', 'woff2', 'eot', 'psd', 'ai', 'eps', 'sketch', 'fig', 'blend', 'fbx', 'glb', 'gltf',
+]);
+
+const PLAIN_TEXT_EXTENSIONS = new Set(['txt', 'md', 'markdown', 'csv', 'tsv', 'log', 'nfo', 'rtf']);
+
+function getLowerBasenameAndExt(filename: string): { base: string; ext: string } {
+  const clean = filename.split('?')[0].split('#')[0];
+  const base = (clean.split('/').pop() || clean).toLowerCase().trim();
+  const dotIdx = base.lastIndexOf('.');
+  const ext = dotIdx > 0 ? base.slice(dotIdx + 1) : '';
+  return { base, ext };
+}
+
+export function isCodeFilename(filename: string): boolean {
+  const { base, ext } = getLowerBasenameAndExt(filename);
+  if (!base) return false;
+  if (CODE_SPECIAL_BASENAMES.has(base) || base.startsWith('.env.')) return true;
+  if (base.startsWith('.') && base.indexOf('.', 1) === -1 && CODE_FILE_EXTENSIONS.has(base.slice(1))) return true;
+  return Boolean(ext && CODE_FILE_EXTENSIONS.has(ext));
+}
+
+export function isKnownBinaryFilename(filename: string): boolean {
+  const { ext } = getLowerBasenameAndExt(filename);
+  return Boolean(ext && KNOWN_BINARY_EXTENSIONS.has(ext));
+}
+
+export function isHtmlOrExecutableMarkup(filename: string, mime?: string): boolean {
+  const { ext } = getLowerBasenameAndExt(filename);
+  const m = (mime || '').toLowerCase().split(';')[0].trim();
+  return ext === 'html' || ext === 'htm' || ext === 'xhtml' || m === 'text/html' || m === 'application/xhtml+xml';
+}
+
+export function looksLikeUtf8TextBytes(bytes: Uint8Array): boolean {
+  if (bytes.length === 0) return true;
+  const sampleLen = Math.min(bytes.length, 32 * 1024);
+  let suspiciousControls = 0;
+
+  // Decode UTF-8 strictly if valid; reject invalid multi-byte sequences when clearly binary
+  try {
+    const decoder = new TextDecoder('utf-8', { fatal: true });
+    // Avoid failing on a split UTF-8 codepoint at sample boundary by dropping up to 3 trailing bytes
+    let end = sampleLen;
+    if (sampleLen < bytes.length && (bytes[sampleLen - 1] & 0x80) !== 0) {
+      let leadIdx = sampleLen - 1;
+      while (leadIdx > 0 && sampleLen - 1 - leadIdx < 3 && (bytes[leadIdx] & 0b11000000) === 0b10000000) {
+        leadIdx--;
+      }
+      const lead = bytes[leadIdx];
+      const expectedLen =
+        (lead & 0b11111000) === 0b11110000 ? 4 :
+        (lead & 0b11110000) === 0b11100000 ? 3 :
+        (lead & 0b11100000) === 0b11000000 ? 2 : 1;
+      if (leadIdx + expectedLen > sampleLen) {
+        end = leadIdx;
+      }
+    }
+    decoder.decode(bytes.subarray(0, end));
+  } catch {
+    return false;
+  }
+
+  for (let i = 0; i < sampleLen; i++) {
+    const b = bytes[i];
+    if (b === 0) return false; // NUL byte -> binary
+    if (b < 0x20 && b !== 0x09 && b !== 0x0a && b !== 0x0d && b !== 0x0c) {
+      suspiciousControls++;
+    }
+  }
+  return suspiciousControls / sampleLen <= 0.01;
+}
+
 export function getMimeTypeFromFilename(filename: string, fallbackMime?: string): string {
   if (fallbackMime && fallbackMime !== 'application/octet-stream' && fallbackMime !== 'binary/octet-stream') {
     return fallbackMime;
   }
-  const ext = filename.split('.').pop()?.toLowerCase() || '';
+  const { base, ext } = getLowerBasenameAndExt(filename);
+  if (CODE_SPECIAL_BASENAMES.has(base) || base.startsWith('.env.')) {
+    return base.endsWith('.json') ? 'application/json' : 'text/plain';
+  }
   const map: Record<string, string> = {
     svg: 'image/svg+xml',
     png: 'image/png',
@@ -130,24 +251,93 @@ export function getMimeTypeFromFilename(filename: string, fallbackMime?: string)
     m4a: 'audio/mp4',
     pdf: 'application/pdf',
     txt: 'text/plain',
+    log: 'text/plain',
     csv: 'text/csv',
+    tsv: 'text/tab-separated-values',
     md: 'text/markdown',
+    mdx: 'text/markdown',
+    markdown: 'text/markdown',
     json: 'application/json',
+    jsonc: 'application/json',
+    json5: 'application/json',
+    jsonl: 'application/json',
+    ndjson: 'application/json',
+    ipynb: 'application/x-ipynb+json',
     xml: 'application/xml',
     html: 'text/html',
     htm: 'text/html',
     css: 'text/css',
+    scss: 'text/x-scss',
+    sass: 'text/x-sass',
+    less: 'text/x-less',
     js: 'application/javascript',
+    mjs: 'application/javascript',
+    cjs: 'application/javascript',
+    jsx: 'text/jsx',
     ts: 'application/typescript',
+    mts: 'application/typescript',
+    cts: 'application/typescript',
+    tsx: 'text/tsx',
+    py: 'text/x-python',
+    pyw: 'text/x-python',
+    pyi: 'text/x-python',
+    java: 'text/x-java-source',
+    c: 'text/x-c',
+    h: 'text/x-c',
+    cpp: 'text/x-c++src',
+    cc: 'text/x-c++src',
+    cxx: 'text/x-c++src',
+    hpp: 'text/x-c++hdr',
+    cs: 'text/x-csharp',
+    go: 'text/x-go',
+    rs: 'text/x-rustsrc',
+    rb: 'text/x-ruby',
+    php: 'application/x-httpd-php',
+    swift: 'text/x-swift',
+    kt: 'text/x-kotlin',
+    kts: 'text/x-kotlin',
+    scala: 'text/x-scala',
+    dart: 'application/dart',
+    r: 'text/x-r',
+    rmd: 'text/markdown',
+    qmd: 'text/markdown',
+    sql: 'application/sql',
+    sh: 'application/x-sh',
+    bash: 'application/x-sh',
+    zsh: 'application/x-sh',
+    ps1: 'text/plain',
+    bat: 'text/plain',
+    yaml: 'application/x-yaml',
+    yml: 'application/x-yaml',
+    toml: 'application/toml',
+    ini: 'text/plain',
+    cfg: 'text/plain',
+    conf: 'text/plain',
+    env: 'text/plain',
+    properties: 'text/plain',
+    vue: 'text/plain',
+    svelte: 'text/plain',
+    astro: 'text/plain',
+    proto: 'text/plain',
+    graphql: 'application/graphql',
+    gql: 'application/graphql',
+    prisma: 'text/plain',
+    tf: 'text/plain',
+    hcl: 'text/plain',
+    diff: 'text/x-diff',
+    patch: 'text/x-diff',
+    tex: 'application/x-tex',
   };
-  return map[ext] || fallbackMime || 'application/octet-stream';
+  if (map[ext]) return map[ext];
+  if (isCodeFilename(filename)) return 'text/plain';
+  return fallbackMime || 'application/octet-stream';
 }
 
 export function getFileCategory(filename: string, mimeType: string = ''): 'folder' | 'image' | 'video' | 'audio' | 'document' | 'archive' | 'code' | 'other' {
   if (filename.endsWith('/') || mimeType === 'application/x-directory') {
     return 'folder';
   }
-  const ext = filename.split('.').pop()?.toLowerCase() || '';
+  const { ext } = getLowerBasenameAndExt(filename);
 
   if (
     mimeType.startsWith('image/') ||
@@ -177,10 +367,88 @@ export function getFileCategory(filename: string, mimeType: string = ''): 'folde
   if (['zip', 'rar', '7z', 'tar', 'gz', 'bz2'].includes(ext)) {
     return 'archive';
   }
-  if (['js', 'ts', 'jsx', 'tsx', 'html', 'css', 'json', 'py', 'java', 'c', 'cpp', 'rs', 'go', 'php', 'sh', 'yaml', 'yml'].includes(ext)) {
+  if (
+    isCodeFilename(filename) ||
+    mimeType === 'application/x-ipynb+json' ||
+    mimeType === 'application/json' ||
+    mimeType === 'application/javascript' ||
+    mimeType === 'application/typescript' ||
+    mimeType === 'application/xml' ||
+    mimeType === 'text/plain' ||
+    mimeType === 'text/x-python'
+  ) {
     return 'code';
   }
   return 'other';
+}
+
+export function resolveEffectiveMime(filename: string, storedMime?: string): string {
+  if (storedMime && storedMime !== 'application/octet-stream' && storedMime !== 'binary/octet-stream') {
+    return storedMime;
+  }
+  return getMimeTypeFromFilename(filename, storedMime);
+}
+
+export function resolveEffectiveCategory(
+  filename: string,
+  storedMime?: string,
+  storedCategory?: 'folder' | 'image' | 'video' | 'audio' | 'document' | 'archive' | 'code' | 'other'
+): 'folder' | 'image' | 'video' | 'audio' | 'document' | 'archive' | 'code' | 'other' {
+  if (storedCategory === 'folder') return 'folder';
+  const effectiveMime = resolveEffectiveMime(filename, storedMime);
+  if (!storedCategory || storedCategory === 'other') {
+    return getFileCategory(filename, effectiveMime);
+  }
+  return storedCategory;
+}
+
+export function isPreviewableCodeOrTextFile(
+  filename: string,
+  mime?: string,
+  category?: string,
+  size?: number
+): { previewable: boolean; sniffRequired: boolean } {
+  const { ext } = getLowerBasenameAndExt(filename);
+  const m = (mime || '').toLowerCase().split(';')[0].trim();
+
+  if (category === 'image' || category === 'video' || category === 'audio' || category === 'archive') {
+    return { previewable: false, sniffRequired: false };
+  }
+  if (ext === 'pdf' || m === 'application/pdf') {
+    return { previewable: false, sniffRequired: false };
+  }
+  if (
+    category === 'code' ||
+    isCodeFilename(filename) ||
+    PLAIN_TEXT_EXTENSIONS.has(ext) ||
+    m.startsWith('text/') ||
+    m === 'application/json' ||
+    m === 'application/x-ipynb+json' ||
+    m === 'application/javascript' ||
+    m === 'application/typescript' ||
+    m === 'application/xml' ||
+    m === 'application/sql' ||
+    m === 'application/toml' ||
+    m === 'application/x-yaml' ||
+    m === 'application/x-sh' ||
+    m === 'application/graphql' ||
+    m.endsWith('+json') ||
+    m.endsWith('+xml')
+  ) {
+    return { previewable: true, sniffRequired: false };
+  }
+
+  // Fallback for unknown code/script extensions saved as 'other' with generic mime (<= 5 MiB)
+  if (
+    (!category || category === 'other') &&
+    !isKnownBinaryFilename(filename) &&
+    (!m || m === 'application/octet-stream' || m === 'binary/octet-stream') &&
+    (size === undefined || size <= 5 * 1024 * 1024)
+  ) {
+    return { previewable: true, sniffRequired: true };
+  }
+
+  return { previewable: false, sniffRequired: false };
 }
 
 export function formatDate(dateString: string | Date | undefined): string {
@@ -217,6 +485,7 @@ export async function downloadFile(
     const res = await fetch(url, { signal: controller.signal });
     if (!res.ok) throw new Error(res.status === 403 ? "Download not allowed" : "Download failed");
 
+    const xDownloadCountRaw = res.headers.get("x-download-count");
     const xFileSize = Number(res.headers.get("x-file-size"));
     const hasEncoding = Boolean(res.headers.get("content-encoding"));
     const contentLength = !hasEncoding ? Number(res.headers.get("content-length")) : 0;
@@ -296,6 +565,25 @@ export async function downloadFile(
     }, 2_000);
 
     downloadManager.complete(id, received, finalTotal, finalSpeed);
+
+    if (
+      typeof window !== "undefined" &&
+      typeof window.dispatchEvent === "function" &&
+      typeof CustomEvent === "function"
+    ) {
+      const parsedDownloadCount =
+        xDownloadCountRaw !== null && xDownloadCountRaw.trim() !== ""
+          ? Number(xDownloadCountRaw)
+          : NaN;
+      window.dispatchEvent(
+        new CustomEvent("voyager:file-downloaded", {
+          detail: {
+            url,
+            downloadCount: Number.isFinite(parsedDownloadCount) ? parsedDownloadCount : undefined,
+          },
+        })
+      );
+    }
   } catch (e) {
     if ((e as Error)?.name === "AbortError") {
       downloadManager.fail(id, "Cancelled");

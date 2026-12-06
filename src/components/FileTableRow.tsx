@@ -21,7 +21,7 @@ import {
   Loader2,
 } from "lucide-react";
 import { CloudFile } from "@/lib/types";
-import { formatDate, downloadFile } from "@/lib/utils";
+import { formatDate, downloadFile, resolveEffectiveCategory } from "@/lib/utils";
 import { isPdfFile } from "@/lib/pdfjs";
 import { PdfThumbnail } from "./media/PdfThumbnail";
 import { getCardPreviewConfig, useProtectedStreamUrl } from "@/lib/useProtectedStreamUrl";
@@ -69,6 +69,10 @@ export const FileTableRow: React.FC<FileTableRowProps> = ({
     enabled: Boolean(requiresStreamTicketForCardImg && !imgError),
   });
   const rowImgSrc = directThumbSrc || resolvedFallbackImgSrc;
+
+  const effectiveCategory = file.isFolder
+    ? "folder"
+    : resolveEffectiveCategory(file.name, file.contentType, file.category);
 
   const getIcon = (category: string) => {
     switch (category) {
@@ -191,7 +195,7 @@ export const FileTableRow: React.FC<FileTableRowProps> = ({
             </div>
           ) : (
             <div className="p-2 rounded-xl bg-slate-100 dark:bg-black border border-black/[0.06] dark:border-white/[0.12] transition-colors shrink-0">
-              {getIcon(file.category)}
+              {getIcon(effectiveCategory)}
             </div>
           )}
           <div className="flex flex-col min-w-0">
@@ -224,6 +228,18 @@ export const FileTableRow: React.FC<FileTableRowProps> = ({
                 </span>
               ) : null}
             </div>
+            {!file.isFolder && (
+              <div className="flex sm:hidden items-center gap-3 text-[10px] text-slate-500 dark:text-zinc-400 mt-0.5 tabular-nums">
+                <span className="inline-flex items-center gap-1">
+                  <Eye className="w-3 h-3" />
+                  <span>{(file.viewCount ?? 0).toLocaleString()}</span>
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  <Download className="w-3 h-3" />
+                  <span>{(file.downloadCount ?? 0).toLocaleString()}</span>
+                </span>
+              </div>
+            )}
             {file.isSharedWithMe && (
               <span className="text-[10px] text-red-600 dark:text-red-400 font-semibold truncate">
                 Shared by {file.sharedBy || "User"} {file.sharedAtFormatted ? `• ${file.sharedAtFormatted}` : ""}
@@ -240,13 +256,37 @@ export const FileTableRow: React.FC<FileTableRowProps> = ({
             ? "bg-red-500/10 dark:bg-red-500/15 border-red-500/25 text-red-600 dark:text-red-400 font-semibold"
             : "bg-slate-100 dark:bg-black/90 border-black/[0.06] dark:border-white/[0.08]"
         }`}>
-          {file.isFolder ? "Folder" : file.category}
+          {file.isFolder ? "Folder" : effectiveCategory}
         </span>
       </td>
 
       {/* File Size */}
       <td className="py-3 px-3 sm:px-4 text-slate-500 dark:text-slate-400 text-xs font-mono">
         {file.isFolder ? "—" : file.sizeFormatted}
+      </td>
+
+      {/* Views & Downloads */}
+      <td className="py-3 px-3 hidden sm:table-cell text-slate-500 dark:text-zinc-400 text-xs tabular-nums whitespace-nowrap">
+        {file.isFolder ? (
+          "—"
+        ) : (
+          <div className="inline-flex items-center gap-3">
+            <span
+              className="inline-flex items-center gap-1"
+              title={`${file.viewCount ?? 0} ${file.viewCount === 1 ? "view" : "views"}`}
+            >
+              <Eye className="w-3.5 h-3.5 text-slate-400 dark:text-zinc-500" />
+              <span>{(file.viewCount ?? 0).toLocaleString()}</span>
+            </span>
+            <span
+              className="inline-flex items-center gap-1"
+              title={`${file.downloadCount ?? 0} ${file.downloadCount === 1 ? "download" : "downloads"}`}
+            >
+              <Download className="w-3.5 h-3.5 text-slate-400 dark:text-zinc-500" />
+              <span>{(file.downloadCount ?? 0).toLocaleString()}</span>
+            </span>
+          </div>
+        )}
       </td>
 
       {/* Last Modified */}

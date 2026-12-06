@@ -7,26 +7,24 @@ import {
   Share2,
   Calendar,
   HardDrive,
-  Music,
   File,
-  RotateCw,
-  ZoomIn,
-  ZoomOut,
   ChevronLeft,
   ChevronRight,
-  Maximize2,
-  Copy,
-  Check,
-  WrapText,
   ShieldAlert,
+  Eye,
 } from "lucide-react";
-import { formatDate, downloadFile } from "@/lib/utils";
-import { getInitialTextWrapPreference, saveTextWrapPreference } from "@/lib/mediaPreference";
-import { fetchProtectedStreamUrl } from "@/lib/useProtectedStreamUrl";
+import {
+  formatDate,
+  downloadFile,
+  isPreviewableCodeOrTextFile,
+  resolveEffectiveCategory,
+  resolveEffectiveMime,
+} from "@/lib/utils";
 import { VideoPlayer } from "./media/VideoPlayer";
 import { AudioPlayer } from "./media/AudioPlayer";
 import { ImageViewer } from "./media/ImageViewer";
 import { PdfViewer } from "./media/PdfViewer";
+import { CodePreviewViewer } from "./media/CodePreviewViewer";
 import { isPdfFile } from "@/lib/pdfjs";
 
 export interface PreviewItem {
@@ -39,9 +37,13 @@ export interface PreviewItem {
   updatedAt?: string;
   contentUrl?: string;
   downloadUrl?: string;
+  viewTrackUrl?: string;
+  streamTicketUrl?: string;
   isStarred?: boolean;
   allowDownload?: boolean;
   downloadRestricted?: boolean;
+  viewCount?: number;
+  downloadCount?: number;
 }
 
 interface FilePreviewModalProps {
@@ -50,6 +52,10 @@ interface FilePreviewModalProps {
   onClose: () => void;
   onShare?: (file: PreviewItem) => void;
   onNavigate?: (file: PreviewItem) => void;
+  onStatsUpdate?: (
+    nodeId: string,
+    stats: { viewCount?: number; downloadCount?: number }
+  ) => void;
 }
 
 export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
@@ -58,89 +64,98 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
   onClose,
   onShare,
   onNavigate,
+  onStatsUpdate,
 }) => {
-  const [zoom, setZoom] = useState(1);
-  const [rotation, setRotation] = useState(0);
-  const [textContent, setTextContent] = useState<string | null>(null);
-  const [isLoadingText, setIsLoadingText] = useState(false);
-  const [copied, setCopied] = useState(false);
-  const [isWrapped, setIsWrapped] = useState<boolean>(() => getInitialTextWrapPreference());
+  const [unsupportedSniffedId, setUnsupportedSniffedId] = useState<string | null>(null);
+  const [liveStats, setLiveStats] = useState<{
+    forId: string;
+    viewCount: number;
+    downloadCount: number;
+  } | null>(null);
 
-  useEffect(() => {
-    setIsWrapped(getInitialTextWrapPreference());
-    const handleWrapChange = (e: any) => {
-      if (e.detail && typeof e.detail.isWrapped === "boolean") {
-        setIsWrapped(e.detail.isWrapped);
-      }
-    };
-    window.addEventListener("text-wrap-preference-change", handleWrapChange);
-    return () => window.removeEventListener("text-wrap-preference-change", handleWrapChange);
-  }, []);
-
-  const handleToggleWrap = () => {
-    const nextVal = !isWrapped;
-    setIsWrapped(nextVal);
-    saveTextWrapPreference(nextVal);
-  };
-
-  const contentUrl = file?.contentUrl || (file ? `/api/nodes/${file.id}/content?disposition=inline` : "");
+  const fileId = file?.id;
+  const contentUrl = file
+    ? file.contentUrl || `/api/nodes/${file.id}/content?disposition=inline`
+    : "";
   const canDownload = file ? !file.downloadRestricted && file.allowDownload !== false : false;
   const downloadUrl =
     file && canDownload
       ? file.downloadUrl || `/api/nodes/${file.id}/content?disposition=attachment`
       : "";
+  const viewTrackUrl = file ? file.viewTrackUrl || `/api/nodes/${file.id}/view` : "";
+  const isFolderItem = file?.category === "folder";
 
-  // Reset transforms when file changes
+  const onStatsUpdateRef = useRef(onStatsUpdate);
+  const initialStatsRef = useRef({
+    views: file?.viewCount ?? 0,
+    downloads: file?.downloadCount ?? 0,
+  });
   useEffect(() => {
-    setZoom(1);
-    setRotation(0);
-    setTextContent(null);
-    setCopied(false);
+    onStatsUpdateRef.current = onStatsUpdate;
+    initialStatsRef.current = {
+      views: file?.viewCount ?? 0,
+      downloads: file?.downloadCount ?? 0,
+    };
+  });
 
-    if (!file?.id) return;
+  // Record 1 view strictly when a file is opened in preview (debounced past StrictMode mount cycle)
+  useEffect(() => {
+    if (!fileId || !viewTrackUrl || isFolderItem) return;
 
-    // Text / Code loading
-    const isTextFile =
-      file.category === "code" ||
-      file.mime?.startsWith("text/") ||
-      file.name.endsWith(".txt") ||
-      file.name.endsWith(".md") ||
-      file.name.endsWith(".json") ||
-      file.name.endsWith(".csv") ||
-      file.name.endsWith(".log") ||
-      file.name.endsWith(".env") ||
-      file.name.endsWith(".yaml") ||
-      file.name.endsWith(".yml") ||
-      file.name.endsWith(".ts") ||
-      file.name.endsWith(".tsx") ||
-      file.name.endsWith(".js") ||
-      file.name.endsWith(".jsx");
-
-    if (isTextFile) {
-      const controller = new AbortController();
-      setIsLoadingText(true);
-      fetchProtectedStreamUrl(contentUrl, canDownload, undefined, controller.signal)
-        .then((finalUrl) => fetch(finalUrl, { signal: controller.signal }))
-        .then((r) => {
-          if (!r.ok) throw new Error("Failed to load text preview.");
-          return r.text();
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      fetch(viewTrackUrl, {
+        method: "POST",
+        credentials: "same-origin",
+        signal: controller.signal,
+      })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (controller.signal.aborted || !data?.ok || !data.counted) return;
+          const nextViews =
+            typeof data.viewCount === "number" ? data.viewCount : undefined;
+          const nextDownloads =
+            typeof data.downloadCount === "number" ? data.downloadCount : undefined;
+          setLiveStats({
+            forId: fileId,
+            viewCount: nextViews ?? initialStatsRef.current.views + 1,
+            downloadCount: nextDownloads ?? initialStatsRef.current.downloads,
+          });
+          onStatsUpdateRef.current?.(fileId, {
+            viewCount: nextViews,
+            downloadCount: nextDownloads,
+          });
         })
-        .then((t) => {
-          setTextContent(t);
-          setIsLoadingText(false);
-        })
-        .catch((err) => {
-          if (err.name !== "AbortError") {
-            setTextContent("Failed to load text preview.");
-            setIsLoadingText(false);
-          }
-        });
+        .catch(() => {});
+    }, 50);
 
-      return () => {
-        controller.abort();
-      };
-    }
-  }, [file?.id, contentUrl, canDownload]);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [fileId, viewTrackUrl, isFolderItem]);
+
+  // Listen for completed downloads targeting this file
+  useEffect(() => {
+    if (!fileId || typeof window === "undefined") return;
+    const handleDownloaded = (e: Event) => {
+      const detail = (e as CustomEvent<{ url?: string; downloadCount?: number }>).detail;
+      if (!detail?.url || !downloadUrl) return;
+      if (detail.url === downloadUrl) {
+        const nextCount =
+          typeof detail.downloadCount === "number"
+            ? detail.downloadCount
+            : (liveStats?.forId === fileId ? liveStats.downloadCount : (file?.downloadCount ?? 0)) + 1;
+        setLiveStats((prev) => ({
+          forId: fileId,
+          viewCount: prev?.forId === fileId ? prev.viewCount : (file?.viewCount ?? 0),
+          downloadCount: nextCount,
+        }));
+      }
+    };
+    window.addEventListener("voyager:file-downloaded", handleDownloaded);
+    return () => window.removeEventListener("voyager:file-downloaded", handleDownloaded);
+  }, [fileId, downloadUrl, file?.viewCount, file?.downloadCount, liveStats]);
 
   // Keyboard navigation, Ctrl+S block when restricted, and escape
   useEffect(() => {
@@ -165,19 +180,39 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
 
   if (!file) return null;
 
+  const effectiveMime = resolveEffectiveMime(file.name, file.mime);
+  const effectiveCategory = resolveEffectiveCategory(file.name, effectiveMime, file.category);
   const currentIdx = itemsList.findIndex((i) => i.id === file.id);
   const hasPrev = currentIdx > 0;
   const hasNext = currentIdx >= 0 && currentIdx < itemsList.length - 1;
 
   const isImage =
-    file
-      ? file.category === "image" ||
-        file.mime?.startsWith("image/") ||
-        /\.(png|jpe?g|gif|webp|svg|bmp|ico|cur|tiff?|avif|apng|heic|heif)$/i.test(file.name)
-      : false;
-  const isPdf = file ? isPdfFile(file.name, file.mime) : false;
-  const isTextPreview = file ? file.category === "code" || textContent !== null || isLoadingText : false;
-  const isFullHeightPreview = Boolean(file && (isImage || file.category === "video" || isPdf || isTextPreview));
+    effectiveCategory === "image" ||
+    effectiveMime.startsWith("image/") ||
+    /\.(png|jpe?g|gif|webp|svg|bmp|ico|cur|tiff?|avif|apng|heic|heif)$/i.test(file.name);
+  const isPdf = isPdfFile(file.name, effectiveMime);
+  const codeCheck = isPreviewableCodeOrTextFile(
+    file.name,
+    effectiveMime,
+    effectiveCategory,
+    file.size
+  );
+  const isCodeOrText =
+    !isImage &&
+    !isPdf &&
+    effectiveCategory !== "video" &&
+    effectiveCategory !== "audio" &&
+    codeCheck.previewable &&
+    unsupportedSniffedId !== file.id;
+
+  const isFullHeightPreview = Boolean(
+    isImage || effectiveCategory === "video" || isPdf || isCodeOrText
+  );
+
+  const displayViews =
+    liveStats?.forId === file.id ? liveStats.viewCount : (file.viewCount ?? 0);
+  const displayDownloads =
+    liveStats?.forId === file.id ? liveStats.downloadCount : (file.downloadCount ?? 0);
 
   const renderContent = () => {
     // 1. Professional Image Viewer
@@ -189,6 +224,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
           filename={file.name}
           fileSize={file.size}
           allowDownload={canDownload}
+          streamTicketUrl={file.streamTicketUrl}
           downloadUrl={canDownload ? downloadUrl : undefined}
           fitParent
         />
@@ -196,20 +232,21 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
     }
 
     // 2. Custom Video Player with Full Control Suite
-    if (file.category === "video") {
+    if (effectiveCategory === "video") {
       return (
         <VideoPlayer
           key={file.id}
           src={contentUrl}
           filename={file.name}
           allowDownload={canDownload}
+          streamTicketUrl={file.streamTicketUrl}
           fitParent
         />
       );
     }
 
     // 3. Custom Audio Player with Animated Sound Wave Visualizer
-    if (file.category === "audio") {
+    if (effectiveCategory === "audio") {
       return (
         <div className="m-auto w-full flex items-center justify-center">
           <AudioPlayer
@@ -218,6 +255,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
             filename={file.name}
             sizeFormatted={file.sizeFormatted}
             allowDownload={canDownload}
+            streamTicketUrl={file.streamTicketUrl}
           />
         </div>
       );
@@ -232,70 +270,34 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
           filename={file.name}
           fileSize={file.size}
           allowDownload={canDownload}
+          streamTicketUrl={file.streamTicketUrl}
           downloadUrl={canDownload ? downloadUrl : undefined}
           fitParent
         />
       );
     }
 
-    // 5. Text / Code / Markdown / CSV Preview
-    if (isTextPreview) {
+    // 5. Jupyter Notebook (.ipynb), Code, Config, Markdown, CSV, and Text Preview
+    if (isCodeOrText) {
       return (
-        <div className="relative w-full h-full min-h-0 p-3 sm:p-4 flex flex-col">
-          <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 pb-2 mb-2 border-b border-slate-200 dark:border-white/10 text-xs text-slate-500 dark:text-slate-400">
-            <span className="font-semibold text-slate-700 dark:text-zinc-300">Text Preview</span>
-            <div className="flex items-center gap-2">
-              <button
-                onClick={handleToggleWrap}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs font-semibold border transition-colors cursor-pointer ${
-                  isWrapped
-                    ? "bg-red-500/15 text-red-600 dark:text-red-400 border-red-500/30 hover:bg-red-500/25 hover:border-red-500/50"
-                    : "bg-slate-100 dark:bg-white/5 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-white/10 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-500/10 hover:border-red-500/25"
-                }`}
-                title={isWrapped ? "Disable word wrap" : "Enable word wrap"}
-              >
-                <WrapText className="w-3.5 h-3.5" />
-                <span>Wrap: {isWrapped ? "On" : "Off"}</span>
-              </button>
-              {canDownload && (
-                <button
-                  onClick={() => {
-                    if (textContent) {
-                      navigator.clipboard.writeText(textContent);
-                      setCopied(true);
-                      setTimeout(() => setCopied(false), 2000);
-                    }
-                  }}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs font-medium border border-slate-200 dark:border-white/10 bg-slate-100 hover:bg-red-500/10 hover:text-red-600 dark:bg-white/5 dark:hover:bg-red-500/10 dark:hover:text-red-400 hover:border-red-500/25 text-slate-600 dark:text-slate-400 transition-colors cursor-pointer"
-                >
-                  {copied ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
-                  {copied ? "Copied" : "Copy Content"}
-                </button>
-              )}
-            </div>
-          </div>
-          <pre
-            onCopy={(e) => {
-              if (!canDownload) e.preventDefault();
-            }}
-            onContextMenu={(e) => {
-              if (!canDownload) e.preventDefault();
-            }}
-            className={`flex-1 w-full p-4 rounded-xl bg-white dark:bg-slate-950 font-mono text-xs text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-white/10 leading-relaxed ${
-              canDownload ? "select-text" : "select-none"
-            } shadow-inner ${
-              isWrapped
-                ? "whitespace-pre-wrap break-words [overflow-wrap:anywhere] overflow-x-hidden overflow-y-auto"
-                : "whitespace-pre overflow-x-auto overflow-y-auto"
-            }`}
-          >
-            {isLoadingText ? "Loading file content..." : textContent}
-          </pre>
-        </div>
+        <CodePreviewViewer
+          key={file.id}
+          src={contentUrl}
+          filename={file.name}
+          mime={effectiveMime}
+          fileSize={file.size}
+          allowDownload={canDownload}
+          downloadUrl={canDownload ? downloadUrl : undefined}
+          streamTicketUrl={file.streamTicketUrl}
+          persistWrapPreference={!file.viewTrackUrl?.startsWith("/api/s/")}
+          fitParent
+          sniffBinary={codeCheck.sniffRequired}
+          onUnsupportedBinary={() => setUnsupportedSniffedId(file.id)}
+        />
       );
     }
 
-    // Default File Info for unsupported formats
+    // Default File Info for binary / unsupported formats
     return (
       <div className="m-auto py-12 sm:py-20 px-6 flex flex-col items-center justify-center text-center gap-4">
         <div className="p-8 rounded-3xl bg-red-500/10 text-red-500 border border-red-500/20 shadow-2xl">
@@ -344,7 +346,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
         <div className="shrink-0 flex items-center justify-between px-4 sm:px-6 py-3 sm:py-4 border-b border-slate-200 dark:border-white/[0.08] bg-slate-50 dark:bg-black/40">
           <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 pr-3">
             <span className="shrink-0 text-[11px] sm:text-xs px-2 sm:px-2.5 py-0.5 sm:py-1 rounded-lg uppercase tracking-wider font-semibold bg-red-500/10 text-red-600 dark:text-red-400 border border-red-500/20">
-              {file.category}
+              {effectiveCategory}
             </span>
             <h3 className="text-sm md:text-base font-semibold text-slate-900 dark:text-white truncate" title={file.name}>
               {file.name}
@@ -419,20 +421,39 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
 
         {/* Modal Footer */}
         <div className="shrink-0 px-4 sm:px-6 py-2.5 sm:py-3.5 bg-slate-50 dark:bg-zinc-950 border-t border-slate-200 dark:border-white/[0.08] flex flex-wrap items-center justify-between text-xs text-slate-600 dark:text-zinc-400 gap-2 sm:gap-4">
-          <div className="flex items-center gap-5">
+          <div className="flex flex-wrap items-center gap-3 sm:gap-5">
             <span className="flex items-center gap-1.5 font-medium">
               <HardDrive className="w-3.5 h-3.5 text-red-500" />
               {file.sizeFormatted}
             </span>
+            <span
+              className="inline-flex items-center gap-1.5 font-medium tabular-nums"
+              title="Total file views"
+            >
+              <Eye className="w-3.5 h-3.5 text-slate-400 dark:text-zinc-500" />
+              <span>
+                {displayViews.toLocaleString()} {displayViews === 1 ? "view" : "views"}
+              </span>
+            </span>
+            <span
+              className="inline-flex items-center gap-1.5 font-medium tabular-nums"
+              title="Total file downloads"
+            >
+              <Download className="w-3.5 h-3.5 text-slate-400 dark:text-zinc-500" />
+              <span>
+                {displayDownloads.toLocaleString()}{" "}
+                {displayDownloads === 1 ? "download" : "downloads"}
+              </span>
+            </span>
             {file.updatedAt && (
-              <span className="flex items-center gap-1.5 font-medium">
+              <span className="hidden md:flex items-center gap-1.5 font-medium">
                 <Calendar className="w-3.5 h-3.5 text-red-500" />
                 {formatDate(file.updatedAt)}
               </span>
             )}
-            {file.mime && (
-              <span className="text-[11px] font-mono text-slate-400 dark:text-zinc-500 hidden sm:inline">
-                {file.mime}
+            {effectiveMime && (
+              <span className="text-[11px] font-mono text-slate-400 dark:text-zinc-500 hidden lg:inline">
+                {effectiveMime}
               </span>
             )}
           </div>

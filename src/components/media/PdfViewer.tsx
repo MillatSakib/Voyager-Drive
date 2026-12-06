@@ -15,7 +15,7 @@ import {
   RefreshCw,
   AlertCircle,
   Eye,
-  Scan,
+  ArrowLeftRight,
 } from "lucide-react";
 import { downloadFile } from "@/lib/utils";
 import { ensurePdfJsLoaded } from "@/lib/pdfjs";
@@ -273,18 +273,29 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     }
   }, []);
 
-  // Sync fullscreen state
+  // Sync fullscreen state when native browser fullscreen changes
   useEffect(() => {
     const handleFullscreenChange = () => {
       const fsEl = document.fullscreenElement || (document as any).webkitFullscreenElement;
-      setIsFullscreen(Boolean(fsEl));
+      if (containerRef.current) {
+        setIsFullscreen(fsEl === containerRef.current);
+      } else {
+        setIsFullscreen(Boolean(fsEl));
+      }
+    };
+    const handleFullscreenError = () => {
+      setIsFullscreen(true);
     };
 
     document.addEventListener("fullscreenchange", handleFullscreenChange);
     document.addEventListener("webkitfullscreenchange", handleFullscreenChange);
+    document.addEventListener("fullscreenerror", handleFullscreenError);
+    document.addEventListener("webkitfullscreenerror", handleFullscreenError);
     return () => {
       document.removeEventListener("fullscreenchange", handleFullscreenChange);
       document.removeEventListener("webkitfullscreenchange", handleFullscreenChange);
+      document.removeEventListener("fullscreenerror", handleFullscreenError);
+      document.removeEventListener("webkitfullscreenerror", handleFullscreenError);
     };
   }, []);
 
@@ -452,21 +463,44 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   }, [pdfDoc, numPages, useIframeFallback, zoom, rotation]);
 
   const toggleFullscreen = useCallback(() => {
-    if (!containerRef.current) return;
+    const el = containerRef.current;
+    if (!el) return;
 
-    if (!document.fullscreenElement && !isFullscreen) {
-      if (containerRef.current.requestFullscreen) {
-        containerRef.current.requestFullscreen().catch(() => setIsFullscreen(true));
-      } else if ((containerRef.current as any).webkitRequestFullscreen) {
-        (containerRef.current as any).webkitRequestFullscreen();
+    const fsEl = document.fullscreenElement || (document as any).webkitFullscreenElement;
+    if (!fsEl && !isFullscreen) {
+      const canUseNative =
+        typeof document.fullscreenEnabled === "boolean" ? document.fullscreenEnabled : true;
+      if (canUseNative && el.requestFullscreen) {
+        try {
+          el.requestFullscreen().catch(() => setIsFullscreen(true));
+        } catch {
+          setIsFullscreen(true);
+        }
+      } else if ((el as any).webkitRequestFullscreen) {
+        try {
+          const maybePromise = (el as any).webkitRequestFullscreen();
+          if (maybePromise && typeof maybePromise.catch === "function") {
+            maybePromise.catch(() => setIsFullscreen(true));
+          }
+        } catch {
+          setIsFullscreen(true);
+        }
       } else {
         setIsFullscreen(true);
       }
     } else {
-      if (document.fullscreenElement && document.exitFullscreen) {
-        document.exitFullscreen().catch(() => setIsFullscreen(false));
-      } else if ((document as any).webkitExitFullscreen) {
-        (document as any).webkitExitFullscreen();
+      if (fsEl && document.exitFullscreen) {
+        try {
+          document.exitFullscreen().catch(() => setIsFullscreen(false));
+        } catch {
+          setIsFullscreen(false);
+        }
+      } else if (fsEl && (document as any).webkitExitFullscreen) {
+        try {
+          (document as any).webkitExitFullscreen();
+        } catch {
+          setIsFullscreen(false);
+        }
       } else {
         setIsFullscreen(false);
       }
@@ -577,12 +611,12 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
       onContextMenu={(e) => {
         if (!downloadUrl) e.preventDefault();
       }}
-      className={`relative flex flex-col bg-[#222326] select-none transition-all duration-200 overflow-hidden ${
+      className={`flex flex-col bg-[#222326] select-none transition-colors duration-200 overflow-hidden ${
         isFullscreen
-          ? "fixed inset-0 z-[99999] w-full h-[100dvh] rounded-none border-0"
+          ? "fixed inset-0 z-[99999] w-screen h-[100dvh] rounded-none border-0"
           : fitParent
-          ? "w-full h-full flex-1 min-h-0 rounded-none border-0"
-          : "w-full h-[70dvh] md:h-[76dvh] min-h-[320px] rounded-2xl border border-black/10 dark:border-white/10 shadow-2xl"
+          ? "relative w-full h-full flex-1 min-h-0 rounded-none border-0"
+          : "relative w-full h-[70dvh] md:h-[76dvh] min-h-[320px] rounded-2xl border border-black/10 dark:border-white/10 shadow-2xl"
       }`}
     >
       {/* Google Drive-style PDF Controls Header Bar */}
@@ -667,11 +701,13 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
                 <ZoomIn className="w-3.5 h-3.5" />
               </button>
               <button
+                type="button"
                 onClick={handleFitWidth}
-                className="p-1 sm:p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/10 transition-colors cursor-pointer inline-flex"
+                className="px-1.5 sm:px-2 py-1 rounded-lg text-slate-300 hover:text-white hover:bg-white/10 transition-colors cursor-pointer inline-flex items-center gap-1"
                 title="Fit to Width"
               >
-                <Scan className="w-3.5 h-3.5" />
+                <ArrowLeftRight className="w-3.5 h-3.5" />
+                <span className="text-[10px] font-medium hidden md:inline">Fit</span>
               </button>
             </div>
           )}

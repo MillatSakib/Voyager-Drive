@@ -46,6 +46,8 @@ export async function POST(
         health: node.health,
         protection: node.protection,
         isStarred: false,
+        viewCount: node.viewCount ?? 0,
+        downloadCount: node.downloadCount ?? 0,
         downloadRestricted,
         downloadRestrictedInherited: downloadRestricted,
         ownDownloadRestricted: null,

@@ -15,7 +15,12 @@ import { collections } from "@/lib/db";
 import { buildActiveShareMongoFilter } from "@/lib/shares/repo";
 import { logAudit } from "@/lib/audit";
 import { okResponse, errorResponse, UnauthorizedError, NotFoundError } from "@/lib/http";
-import { formatBytes, formatDate } from "@/lib/utils";
+import {
+  formatBytes,
+  formatDate,
+  resolveEffectiveMime,
+  resolveEffectiveCategory,
+} from "@/lib/utils";
 
 export const maxDuration = 60;
 export const dynamic = "force-dynamic";
@@ -78,6 +83,13 @@ export async function GET(
       breadcrumbs.push({ id: node._id.toString(), name: node.name });
     }
 
+    const effectiveMime =
+      node.type === "folder" ? node.mime : resolveEffectiveMime(node.name, node.mime);
+    const effectiveCategory =
+      node.type === "folder"
+        ? "folder"
+        : resolveEffectiveCategory(node.name, effectiveMime, node.category);
+
     return okResponse({
       node: {
         id: node._id.toString(),
@@ -85,8 +97,10 @@ export async function GET(
         type: node.type,
         size: node.size,
         sizeFormatted: node.type === "folder" ? "" : formatBytes(node.size),
-        mime: node.mime,
-        category: node.category,
+        mime: effectiveMime,
+        category: effectiveCategory,
+        viewCount: node.type === "file" ? (node.viewCount ?? 0) : undefined,
+        downloadCount: node.type === "file" ? (node.downloadCount ?? 0) : undefined,
         parentId: node.parentId ? node.parentId.toString() : null,
         ancestors: node.ancestors.map((a) => a.toString()),
         breadcrumbs,

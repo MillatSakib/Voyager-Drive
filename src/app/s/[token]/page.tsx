@@ -15,9 +15,6 @@ import {
   Folder,
   FolderOpen,
   ChevronRight,
-  Copy,
-  Check,
-  WrapText,
   FileText,
   Loader2,
   Sun,
@@ -30,9 +27,13 @@ import {
   Search,
   X,
 } from "lucide-react";
-import { downloadFile, formatBytes } from "@/lib/utils";
-import { getInitialTextWrapPreference, saveTextWrapPreference } from "@/lib/mediaPreference";
-import { fetchProtectedStreamUrl } from "@/lib/useProtectedStreamUrl";
+import {
+  downloadFile,
+  formatBytes,
+  isPreviewableCodeOrTextFile,
+  resolveEffectiveCategory,
+  resolveEffectiveMime,
+} from "@/lib/utils";
 import { CloudFile } from "@/lib/types";
 import { AnimatedBackground } from "@/components/AnimatedBackground";
 import { FileCard } from "@/components/FileCard";
@@ -41,6 +42,7 @@ import { VideoPlayer } from "@/components/media/VideoPlayer";
 import { AudioPlayer } from "@/components/media/AudioPlayer";
 import { ImageViewer } from "@/components/media/ImageViewer";
 import { PdfViewer } from "@/components/media/PdfViewer";
+import { CodePreviewViewer } from "@/components/media/CodePreviewViewer";
 import { isPdfFile } from "@/lib/pdfjs";
 import { FilePreviewModal, PreviewItem } from "@/components/FilePreviewModal";
 
@@ -125,12 +127,8 @@ export default function ShareViewerPage() {
 
   // Preview file inside folder modal state
   const [previewFile, setPreviewFile] = useState<PreviewItem | null>(null);
-
-  // Text / Code preview state (for direct single file share)
-  const [textContent, setTextContent] = useState<string | null>(null);
-  const [isLoadingText, setIsLoadingText] = useState(false);
-  const [copied, setCopied] = useState(false);
-  const [isWrapped, setIsWrapped] = useState<boolean>(() => getInitialTextWrapPreference());
+  const [unsupportedSingleSniffId, setUnsupportedSingleSniffId] = useState<string | null>(null);
+  const recordedSingleViewKeyRef = useRef<string | null>(null);
 
   // Sync Light/Dark theme with document.documentElement
   useEffect(() => {
@@ -171,23 +169,6 @@ export default function ShareViewerPage() {
     setViewMode(mode);
     localStorage.setItem("custom_drive_share_view", mode);
   }, []);
-
-  useEffect(() => {
-    setIsWrapped(getInitialTextWrapPreference());
-    const handleWrapChange = (e: any) => {
-      if (e.detail && typeof e.detail.isWrapped === "boolean") {
-        setIsWrapped(e.detail.isWrapped);
-      }
-    };
-    window.addEventListener("text-wrap-preference-change", handleWrapChange);
-    return () => window.removeEventListener("text-wrap-preference-change", handleWrapChange);
-  }, []);
-
-  const handleToggleWrap = () => {
-    const nextVal = !isWrapped;
-    setIsWrapped(nextVal);
-    saveTextWrapPreference(nextVal, false);
-  };
 
   const folderAbortRef = useRef<AbortController | null>(null);
 
@@ -268,6 +249,8 @@ export default function ShareViewerPage() {
     setBreadcrumbs([]);
     setCurrentFolderId(null);
     setPreviewFile(null);
+    setUnsupportedSingleSniffId(null);
+    recordedSingleViewKeyRef.current = null;
     setPassword("");
     setOtpSent(false);
     setOtpCode("");
@@ -287,55 +270,100 @@ export default function ShareViewerPage() {
     }
   }, [isUnlocked, shareData?.node?.id]);
 
-  // For single text/code file previews
-  useEffect(() => {
-    if (isUnlocked && shareData?.node && shareData.node.type === "file") {
-      const n = shareData.node;
-      const isText =
-        n.category === "code" ||
-        n.mime?.startsWith("text/") ||
-        n.name.endsWith(".txt") ||
-        n.name.endsWith(".md") ||
-        n.name.endsWith(".json") ||
-        n.name.endsWith(".csv") ||
-        n.name.endsWith(".log") ||
-        n.name.endsWith(".env") ||
-        n.name.endsWith(".js") ||
-        n.name.endsWith(".ts") ||
-        n.name.endsWith(".py") ||
-        n.name.endsWith(".html") ||
-        n.name.endsWith(".css");
+  // Count 1 file view only when a single-file share is unlocked and opened (never for folders)
+  const unlockedSingleNodeId =
+    isUnlocked && shareData?.node?.type === "file" ? (shareData.node.id as string) : null;
 
-      if (isText) {
-        const controller = new AbortController();
-        const allowDl = Boolean(shareData.share?.allowDownload && !n.downloadRestricted);
-        const rawUrl = `/api/s/${token}/nodes/${n.id}/content?disposition=inline`;
-        setIsLoadingText(true);
-        fetchProtectedStreamUrl(
-          rawUrl,
-          allowDl,
-          `/api/s/${token}/nodes/${n.id}/stream-ticket`,
-          controller.signal
-        )
-          .then((finalUrl) => fetch(finalUrl, { signal: controller.signal }))
-          .then((r) => {
-            if (!r.ok) throw new Error("Failed to load text preview.");
-            return r.text();
-          })
-          .then((t) => {
-            setTextContent(t);
-            setIsLoadingText(false);
-          })
-          .catch((err) => {
-            if (err?.name !== "AbortError") {
-              setTextContent("Failed to load text preview.");
-              setIsLoadingText(false);
-            }
+  useEffect(() => {
+    if (!token || !unlockedSingleNodeId) return;
+    const viewKey = `${token}:${unlockedSingleNodeId}`;
+    if (recordedSingleViewKeyRef.current === viewKey) return;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      recordedSingleViewKeyRef.current = viewKey;
+      fetch(`/api/s/${token}/nodes/${unlockedSingleNodeId}/view`, {
+        method: "POST",
+        credentials: "same-origin",
+        signal: controller.signal,
+      })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (controller.signal.aborted || !data?.ok || !data.counted) return;
+          setShareData((prev: any) => {
+            if (!prev?.node || prev.node.id !== unlockedSingleNodeId) return prev;
+            return {
+              ...prev,
+              node: {
+                ...prev.node,
+                viewCount:
+                  typeof data.viewCount === "number"
+                    ? data.viewCount
+                    : (prev.node.viewCount ?? 0) + 1,
+                downloadCount:
+                  typeof data.downloadCount === "number"
+                    ? data.downloadCount
+                    : prev.node.downloadCount ?? 0,
+              },
+            };
           });
-        return () => controller.abort();
-      }
-    }
-  }, [isUnlocked, shareData?.node?.id, shareData?.share?.allowDownload, shareData?.node?.downloadRestricted, token]);
+        })
+        .catch(() => {
+          recordedSingleViewKeyRef.current = null;
+        });
+    }, 50);
+
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [token, unlockedSingleNodeId]);
+
+  // Keep shared view's downloadCount updated immediately on download completion
+  useEffect(() => {
+    if (!token || typeof window === "undefined") return;
+    const handleDownloaded = (e: Event) => {
+      const detail = (e as CustomEvent<{ url?: string; downloadCount?: number }>).detail;
+      if (!detail?.url) return;
+      const match = detail.url.match(/\/api\/s\/[^/]+\/nodes\/([^/?]+)\/content/);
+      const targetNodeId = match?.[1];
+      if (!targetNodeId) return;
+
+      setShareData((prev: any) => {
+        if (!prev?.node || prev.node.id !== targetNodeId || prev.node.type !== "file") return prev;
+        const nextCount =
+          typeof detail.downloadCount === "number"
+            ? detail.downloadCount
+            : (prev.node.downloadCount ?? 0) + 1;
+        return {
+          ...prev,
+          node: { ...prev.node, downloadCount: nextCount },
+        };
+      });
+
+      setFolderNodes((prev) =>
+        prev.map((c) => {
+          if (c.id !== targetNodeId || c.type !== "file") return c;
+          const nextCount =
+            typeof detail.downloadCount === "number"
+              ? detail.downloadCount
+              : (c.downloadCount ?? 0) + 1;
+          return { ...c, downloadCount: nextCount };
+        })
+      );
+
+      setPreviewFile((prev) => {
+        if (!prev || prev.id !== targetNodeId) return prev;
+        const nextCount =
+          typeof detail.downloadCount === "number"
+            ? detail.downloadCount
+            : (prev.downloadCount ?? 0) + 1;
+        return { ...prev, downloadCount: nextCount };
+      });
+    };
+    window.addEventListener("voyager:file-downloaded", handleDownloaded);
+    return () => window.removeEventListener("voyager:file-downloaded", handleDownloaded);
+  }, [token]);
 
   const handlePasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -445,6 +473,13 @@ export default function ShareViewerPage() {
         ? Boolean(child.downloadRestricted || !shareAllowDownload)
         : Boolean(child.downloadRestricted || !canDl);
 
+      const effectiveMime = isFolder
+        ? child.mime || "application/x-directory"
+        : resolveEffectiveMime(child.name, child.mime);
+      const effectiveCategory = isFolder
+        ? "folder"
+        : resolveEffectiveCategory(child.name, effectiveMime, child.category);
+
       return {
         id: child.id,
         key: child.id,
@@ -452,8 +487,8 @@ export default function ShareViewerPage() {
         size: child.size ?? 0,
         sizeFormatted: child.sizeFormatted || formatBytes(child.size ?? 0),
         lastModified: child.updatedAt || new Date().toISOString(),
-        contentType: child.mime || "application/octet-stream",
-        category: (child.category || (isFolder ? "folder" : "other")) as CloudFile["category"],
+        contentType: effectiveMime,
+        category: effectiveCategory,
         isFolder,
         parentId: child.parentId ?? currentFolderId,
         previewUrl: !isFolder ? `/api/s/${token}/nodes/${child.id}/content?disposition=inline` : undefined,
@@ -461,6 +496,8 @@ export default function ShareViewerPage() {
         downloadRestricted: effectiveRestricted,
         ownDownloadRestricted: canDl ? child.ownDownloadRestricted : undefined,
         allowDownload: canDl,
+        viewCount: !isFolder ? (child.viewCount ?? 0) : undefined,
+        downloadCount: !isFolder ? (child.downloadCount ?? 0) : undefined,
       };
     });
   }, [filteredRawNodes, shareData?.share?.allowDownload, currentFolderId, token]);
@@ -484,8 +521,12 @@ export default function ShareViewerPage() {
         updatedAt: file.lastModified,
         contentUrl: `/api/s/${token}/nodes/${file.id}/content?disposition=inline`,
         downloadUrl: canDl ? `/api/s/${token}/nodes/${file.id}/content?disposition=attachment` : undefined,
+        viewTrackUrl: `/api/s/${token}/nodes/${file.id}/view`,
+        streamTicketUrl: `/api/s/${token}/nodes/${file.id}/stream-ticket`,
         allowDownload: canDl,
         downloadRestricted: Boolean(file.downloadRestricted || !canDl),
+        viewCount: raw?.viewCount ?? file.viewCount ?? 0,
+        downloadCount: raw?.downloadCount ?? file.downloadCount ?? 0,
       });
     },
     [folderNodes, shareData?.share?.allowDownload, token]
@@ -497,18 +538,24 @@ export default function ShareViewerPage() {
       .filter((c) => c.type === "file")
       .map((c) => {
         const canDl = Boolean(c.canDownload ?? (shareAllowDownload && !c.downloadRestricted));
+        const effectiveMime = resolveEffectiveMime(c.name, c.mime);
+        const effectiveCategory = resolveEffectiveCategory(c.name, effectiveMime, c.category);
         return {
           id: c.id,
           name: c.name,
-          category: c.category,
-          mime: c.mime,
+          category: effectiveCategory,
+          mime: effectiveMime,
           size: c.size,
           sizeFormatted: c.sizeFormatted,
           updatedAt: c.updatedAt,
           contentUrl: `/api/s/${token}/nodes/${c.id}/content?disposition=inline`,
           downloadUrl: canDl ? `/api/s/${token}/nodes/${c.id}/content?disposition=attachment` : undefined,
+          viewTrackUrl: `/api/s/${token}/nodes/${c.id}/view`,
+          streamTicketUrl: `/api/s/${token}/nodes/${c.id}/stream-ticket`,
           allowDownload: canDl,
           downloadRestricted: Boolean(c.downloadRestricted || !canDl),
+          viewCount: c.viewCount ?? 0,
+          downloadCount: c.downloadCount ?? 0,
         };
       });
   }, [folderNodes, shareData?.share?.allowDownload, token]);
@@ -736,6 +783,20 @@ export default function ShareViewerPage() {
   const contentUrl = `/api/s/${token}/nodes/${node.id}/content?disposition=inline`;
   const downloadUrl = `/api/s/${token}/nodes/${node.id}/content?disposition=attachment`;
   const canDownloadRoot = Boolean(share.allowDownload && !node.downloadRestricted);
+  const rootEffectiveMime =
+    node.type === "folder" ? node.mime : resolveEffectiveMime(node.name, node.mime);
+  const rootEffectiveCategory =
+    node.type === "folder"
+      ? "folder"
+      : resolveEffectiveCategory(node.name, rootEffectiveMime, node.category);
+  const rootCodeCheck =
+    node.type === "file"
+      ? isPreviewableCodeOrTextFile(node.name, rootEffectiveMime, rootEffectiveCategory, node.size)
+      : { previewable: false, sniffRequired: false };
+  const rootIsCodePreview =
+    node.type === "file" &&
+    rootCodeCheck.previewable &&
+    unsupportedSingleSniffId !== node.id;
 
   return (
     <div
@@ -757,9 +818,9 @@ export default function ShareViewerPage() {
           <ShareBrandBadge />
           <div className="h-5 w-px bg-black/[0.08] dark:bg-white/[0.12] shrink-0" />
           <span className="text-[11px] px-2.5 py-0.5 rounded-md uppercase tracking-wider font-semibold bg-red-500/10 text-red-600 dark:text-red-400 border border-red-500/20 shrink-0">
-            {node.type === "folder" ? "Folder" : node.category}
+            {node.type === "folder" ? "Folder" : rootEffectiveCategory}
           </span>
-          <h1 className="text-sm sm:text-base font-semibold text-slate-900 dark:text-white truncate max-w-[180px] sm:max-w-xs md:max-w-md" title={node.name}>
+          <h1 className="text-sm sm:text-base font-semibold text-slate-900 dark:text-white truncate max-w-[140px] sm:max-w-xs md:max-w-md" title={node.name}>
             {node.name}
           </h1>
           {node.type === "file" && node.sizeFormatted && (
@@ -770,10 +831,34 @@ export default function ShareViewerPage() {
         </div>
 
         <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
-          <span className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-slate-100 dark:bg-zinc-900 border border-black/[0.06] dark:border-white/[0.1] text-[11px] font-medium text-slate-600 dark:text-zinc-300">
-            <Eye className="w-3.5 h-3.5 text-slate-500 dark:text-zinc-400" />
-            <span>View Only</span>
-          </span>
+          {node.type === "file" && (
+            <div className="inline-flex items-center gap-2.5 px-2.5 py-1 rounded-xl bg-slate-100 dark:bg-zinc-900 border border-black/[0.06] dark:border-white/[0.1] text-[11px] font-medium text-slate-600 dark:text-zinc-300 tabular-nums">
+              <span
+                className="inline-flex items-center gap-1"
+                title={`${node.viewCount ?? 0} ${node.viewCount === 1 ? "view" : "views"}`}
+              >
+                <Eye className="w-3.5 h-3.5 text-slate-500 dark:text-zinc-400" />
+                <span>{(node.viewCount ?? 0).toLocaleString()}</span>
+                <span className="hidden xl:inline">{node.viewCount === 1 ? "view" : "views"}</span>
+              </span>
+              <span className="h-3 w-px bg-black/10 dark:bg-white/15" />
+              <span
+                className="inline-flex items-center gap-1"
+                title={`${node.downloadCount ?? 0} ${node.downloadCount === 1 ? "download" : "downloads"}`}
+              >
+                <Download className="w-3.5 h-3.5 text-slate-500 dark:text-zinc-400" />
+                <span>{(node.downloadCount ?? 0).toLocaleString()}</span>
+                <span className="hidden xl:inline">{node.downloadCount === 1 ? "download" : "downloads"}</span>
+              </span>
+            </div>
+          )}
+
+          {!canDownloadRoot && (
+            <span className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-slate-100 dark:bg-zinc-900 border border-black/[0.06] dark:border-white/[0.1] text-[11px] font-medium text-slate-600 dark:text-zinc-300">
+              <Eye className="w-3.5 h-3.5 text-slate-500 dark:text-zinc-400" />
+              <span>View Only</span>
+            </span>
+          )}
 
           {canDownloadRoot ? (
             node.type === "file" ? (
@@ -969,6 +1054,7 @@ export default function ShareViewerPage() {
                       <th className="py-2.5 px-3 sm:px-4">Name</th>
                       <th className="py-2.5 px-4 hidden sm:table-cell">Category</th>
                       <th className="py-2.5 px-3 sm:px-4">Size</th>
+                      <th className="py-2.5 px-3 hidden sm:table-cell">Stats</th>
                       <th className="py-2.5 px-4 hidden md:table-cell">Modified</th>
                       <th className="py-2.5 px-3 sm:px-4 text-right">Actions</th>
                     </tr>
@@ -999,8 +1085,8 @@ export default function ShareViewerPage() {
         ) : (
           <div className="flex-1 flex items-center justify-center">
             <div className="w-full max-w-5xl flex items-center justify-center">
-              {node.category === "image" ||
-              node.mime?.startsWith("image/") ||
+              {rootEffectiveCategory === "image" ||
+              rootEffectiveMime?.startsWith("image/") ||
               /\.(png|jpe?g|gif|webp|svg|bmp|ico|cur|tiff?|avif|apng|heic|heif)$/i.test(node.name) ? (
                 <div className="w-full rounded-3xl border border-slate-200 dark:border-white/10 bg-white/95 dark:bg-zinc-950/95 overflow-hidden shadow-lg p-2">
                   <ImageViewer
@@ -1012,7 +1098,7 @@ export default function ShareViewerPage() {
                     downloadUrl={canDownloadRoot ? downloadUrl : undefined}
                   />
                 </div>
-              ) : node.category === "video" ? (
+              ) : rootEffectiveCategory === "video" ? (
                 <div className="w-full flex items-center justify-center">
                   <VideoPlayer
                     src={contentUrl}
@@ -1021,7 +1107,7 @@ export default function ShareViewerPage() {
                     streamTicketUrl={`/api/s/${token}/nodes/${node.id}/stream-ticket`}
                   />
                 </div>
-              ) : node.category === "audio" ? (
+              ) : rootEffectiveCategory === "audio" ? (
                 <div className="w-full flex items-center justify-center py-6">
                   <AudioPlayer
                     src={contentUrl}
@@ -1031,7 +1117,7 @@ export default function ShareViewerPage() {
                     streamTicketUrl={`/api/s/${token}/nodes/${node.id}/stream-ticket`}
                   />
                 </div>
-              ) : isPdfFile(node.name, node.mime) ? (
+              ) : isPdfFile(node.name, rootEffectiveMime) ? (
                 <PdfViewer
                   src={contentUrl}
                   filename={node.name}
@@ -1040,57 +1126,20 @@ export default function ShareViewerPage() {
                   streamTicketUrl={`/api/s/${token}/nodes/${node.id}/stream-ticket`}
                   downloadUrl={canDownloadRoot ? downloadUrl : undefined}
                 />
-              ) : node.category === "code" || textContent !== null || isLoadingText ? (
-                <div className="w-full h-[70dvh] min-h-[320px] rounded-3xl border border-slate-200 dark:border-white/10 bg-white/90 dark:bg-zinc-950/90 backdrop-blur-md overflow-hidden shadow-lg p-3 sm:p-4 flex flex-col">
-                  <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 pb-3 mb-2 border-b border-slate-200 dark:border-white/10 text-xs text-slate-500 dark:text-slate-400">
-                    <span className="font-semibold text-slate-700 dark:text-zinc-300">File Content Preview</span>
-                    <div className="flex items-center gap-2">
-                      <button
-                        onClick={handleToggleWrap}
-                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors cursor-pointer ${
-                          isWrapped
-                            ? "bg-red-500/15 text-red-600 dark:text-red-400 border-red-500/30 hover:bg-red-500/25 hover:border-red-500/50"
-                            : "bg-slate-100 dark:bg-white/10 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-white/10 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-500/10 hover:border-red-500/25"
-                        }`}
-                        title={isWrapped ? "Disable word wrap" : "Enable word wrap"}
-                      >
-                        <WrapText className="w-3.5 h-3.5" />
-                        <span>Wrap: {isWrapped ? "On" : "Off"}</span>
-                      </button>
-                      {canDownloadRoot && (
-                        <button
-                          onClick={() => {
-                            if (textContent) {
-                              navigator.clipboard.writeText(textContent);
-                              setCopied(true);
-                              setTimeout(() => setCopied(false), 2000);
-                            }
-                          }}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-red-500/10 hover:text-red-600 dark:bg-white/10 dark:hover:bg-red-500/10 dark:hover:text-red-400 border border-slate-200 dark:border-white/10 hover:border-red-500/25 text-slate-800 dark:text-white transition-colors cursor-pointer font-medium text-xs"
-                        >
-                          {copied ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
-                          {copied ? "Copied" : "Copy Content"}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                  <pre
-                    onCopy={(e) => {
-                      if (!canDownloadRoot) e.preventDefault();
-                    }}
-                    onContextMenu={(e) => {
-                      if (!canDownloadRoot) e.preventDefault();
-                    }}
-                    className={`flex-1 w-full p-4 rounded-2xl bg-slate-50 dark:bg-black font-mono text-xs text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-white/10 leading-relaxed ${
-                      canDownloadRoot ? "select-text" : "select-none"
-                    } shadow-inner ${
-                      isWrapped
-                        ? "whitespace-pre-wrap break-words [overflow-wrap:anywhere] overflow-x-hidden overflow-y-auto"
-                        : "whitespace-pre overflow-x-auto overflow-y-auto"
-                    }`}
-                  >
-                    {isLoadingText ? "Loading file content..." : textContent}
-                  </pre>
+              ) : rootIsCodePreview ? (
+                <div className="w-full">
+                  <CodePreviewViewer
+                    src={contentUrl}
+                    filename={node.name}
+                    mime={rootEffectiveMime}
+                    fileSize={node.size}
+                    allowDownload={canDownloadRoot}
+                    downloadUrl={canDownloadRoot ? downloadUrl : undefined}
+                    streamTicketUrl={`/api/s/${token}/nodes/${node.id}/stream-ticket`}
+                    persistWrapPreference={false}
+                    sniffBinary={rootCodeCheck.sniffRequired}
+                    onUnsupportedBinary={() => setUnsupportedSingleSniffId(node.id)}
+                  />
                 </div>
               ) : (
                 <div className="w-full max-w-md p-10 text-center rounded-3xl border border-slate-200 dark:border-white/10 bg-white/90 dark:bg-zinc-950/90 backdrop-blur-md shadow-xl space-y-4">
@@ -1101,6 +1150,10 @@ export default function ShareViewerPage() {
                     <h3 className="text-base font-semibold text-slate-800 dark:text-white">{node.name}</h3>
                     <p className="text-xs text-slate-500 dark:text-zinc-400 mt-1 font-mono">
                       {node.sizeFormatted} • Preview not available for this format
+                    </p>
+                    <p className="text-[11px] text-slate-500 dark:text-zinc-400 mt-2 tabular-nums">
+                      {(node.viewCount ?? 0).toLocaleString()} {node.viewCount === 1 ? "view" : "views"} ·{" "}
+                      {(node.downloadCount ?? 0).toLocaleString()} {node.downloadCount === 1 ? "download" : "downloads"}
                     </p>
                   </div>
                   {canDownloadRoot ? (
@@ -1131,6 +1184,25 @@ export default function ShareViewerPage() {
           itemsList={previewItemsList}
           onClose={() => setPreviewFile(null)}
           onNavigate={(item) => setPreviewFile(item)}
+          onStatsUpdate={(nodeId, statsPatch) => {
+            setFolderNodes((prev) =>
+              prev.map((c) =>
+                c.id === nodeId
+                  ? {
+                      ...c,
+                      viewCount:
+                        typeof statsPatch.viewCount === "number"
+                          ? statsPatch.viewCount
+                          : c.viewCount,
+                      downloadCount:
+                        typeof statsPatch.downloadCount === "number"
+                          ? statsPatch.downloadCount
+                          : c.downloadCount,
+                    }
+                  : c
+              )
+            );
+          }}
         />
       )}
     </div>

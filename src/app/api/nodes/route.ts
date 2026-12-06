@@ -12,7 +12,12 @@ import {
   resolveEffectiveDownloadRestrictedMap,
 } from "@/lib/nodes/repo";
 import { okResponse, errorResponse, UnauthorizedError, BadRequestError } from "@/lib/http";
-import { formatBytes, formatDate } from "@/lib/utils";
+import {
+  formatBytes,
+  formatDate,
+  resolveEffectiveMime,
+  resolveEffectiveCategory,
+} from "@/lib/utils";
 import { collections, NodeDoc } from "@/lib/db";
 import { scheduleStaleUploadSweep } from "@/lib/jobs/cleanup";
 import { env } from "@/lib/env";
@@ -33,6 +38,12 @@ async function formatSharedNodes(
       const effInfo = effectiveRestrictedMap.get(n._id.toString());
       const finalAllowDownload = !effInfo?.effective && allowDownload !== false;
       const finalRestricted = !finalAllowDownload;
+      const effectiveMime =
+        n.type === "folder" ? n.mime : resolveEffectiveMime(n.name, n.mime);
+      const effectiveCategory =
+        n.type === "folder"
+          ? "folder"
+          : resolveEffectiveCategory(n.name, effectiveMime, n.category);
 
       return {
         id: n._id.toString(),
@@ -40,8 +51,8 @@ async function formatSharedNodes(
         type: n.type,
         size: n.size,
         sizeFormatted: n.type === "folder" ? "" : formatBytes(n.size),
-        mime: n.mime,
-        category: n.category,
+        mime: effectiveMime,
+        category: effectiveCategory,
         parentId: n.parentId ? n.parentId.toString() : null,
         ancestors: n.ancestors.map((a) => a.toString()),
         status: n.status,
@@ -63,6 +74,8 @@ async function formatSharedNodes(
           typeof n.downloadRestricted === "boolean" ? n.downloadRestricted : null,
         shareId,
         isSharedWithMe: true,
+        viewCount: n.type === "file" ? (n.viewCount ?? 0) : undefined,
+        downloadCount: n.type === "file" ? (n.downloadCount ?? 0) : undefined,
       };
     }
   );
@@ -74,14 +87,20 @@ function formatOwnedNode(
   restrictionMap: Map<string, { effective: boolean; inherited: boolean }>
 ) {
   const restriction = restrictionMap.get(n._id.toString());
+  const effectiveMime =
+    n.type === "folder" ? n.mime : resolveEffectiveMime(n.name, n.mime);
+  const effectiveCategory =
+    n.type === "folder"
+      ? "folder"
+      : resolveEffectiveCategory(n.name, effectiveMime, n.category);
   return {
     id: n._id.toString(),
     name: n.name,
     type: n.type,
     size: n.size,
     sizeFormatted: n.type === "folder" ? "" : formatBytes(n.size),
-    mime: n.mime,
-    category: n.category,
+    mime: effectiveMime,
+    category: effectiveCategory,
     parentId: n.parentId ? n.parentId.toString() : null,
     ancestors: n.ancestors.map((a) => a.toString()),
     status: n.status,
@@ -98,6 +117,8 @@ function formatOwnedNode(
     updatedAtFormatted: formatDate(n.updatedAt),
     createdAt: n.createdAt,
     lastAccessedAt: n.lastAccessedAt,
+    viewCount: n.type === "file" ? (n.viewCount ?? 0) : undefined,
+    downloadCount: n.type === "file" ? (n.downloadCount ?? 0) : undefined,
   };
 }
 
@@ -162,7 +183,8 @@ export async function GET(req: NextRequest) {
         } else if (n.status === "ready") {
           if (starSet.has(n._id.toString())) readyStarCount++;
           if (n.type === "file") {
-            counts[n.category] = (counts[n.category] || 0) + 1;
+            const effCat = resolveEffectiveCategory(n.name, resolveEffectiveMime(n.name, n.mime), n.category);
+            counts[effCat] = (counts[effCat] || 0) + 1;
             allCount++;
           }
         }
@@ -258,7 +280,7 @@ export async function GET(req: NextRequest) {
       const starsCol = await collections.stars();
       const userStars = await starsCol.find({ userId: auth.user._id }).toArray();
       const starSet = new Set(userStars.map((s) => s.nodeId.toString()));
-      const formatted = formatSharedNodes(sharedItems, starSet);
+      const formatted = await formatSharedNodes(sharedItems, starSet);
 
       // Aggregate category counts for the user across all ready files
       const nodesCol = await collections.nodes();

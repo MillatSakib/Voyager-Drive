@@ -66,6 +66,7 @@ import {
   queryDriveSnapshot,
   resolveFolderBreadcrumbsFromCache,
   upsertNodesInSnapshot,
+  updateNodeStatsInSnapshot,
   renameNodeInSnapshot,
   toggleStarInSnapshot,
   setDownloadRestrictedInSnapshot,
@@ -1873,6 +1874,10 @@ export default function DrivePage() {
       category: liveFile.category as any,
       mime: liveFile.contentType,
       updatedAt: liveFile.lastModified,
+      viewCount: liveFile.viewCount ?? 0,
+      downloadCount: liveFile.downloadCount ?? 0,
+      viewTrackUrl: `/api/nodes/${liveFile.id}/view`,
+      streamTicketUrl: `/api/nodes/${liveFile.id}/stream-ticket`,
       allowDownload: liveFile.isSharedWithMe
         ? liveFile.allowDownload !== false && !liveFile.downloadRestricted
         : !liveFile.downloadRestricted,
@@ -1881,20 +1886,49 @@ export default function DrivePage() {
   }, [previewFile, files]);
 
   const previewModalItemsList = useMemo(() => {
-    return files.map((f) => ({
-      id: f.id!,
-      name: f.name,
-      size: f.size,
-      sizeFormatted: f.sizeFormatted,
-      category: f.category as any,
-      mime: f.contentType,
-      updatedAt: f.lastModified,
-      allowDownload: f.isSharedWithMe
-        ? f.allowDownload !== false && !f.downloadRestricted
-        : !f.downloadRestricted,
-      downloadRestricted: Boolean(f.downloadRestricted),
-    }));
+    return files
+      .filter((f) => !f.isFolder && Boolean(f.id))
+      .map((f) => ({
+        id: f.id!,
+        name: f.name,
+        size: f.size,
+        sizeFormatted: f.sizeFormatted,
+        category: f.category as any,
+        mime: f.contentType,
+        updatedAt: f.lastModified,
+        viewCount: f.viewCount ?? 0,
+        downloadCount: f.downloadCount ?? 0,
+        viewTrackUrl: `/api/nodes/${f.id}/view`,
+        streamTicketUrl: `/api/nodes/${f.id}/stream-ticket`,
+        allowDownload: f.isSharedWithMe
+          ? f.allowDownload !== false && !f.downloadRestricted
+          : !f.downloadRestricted,
+        downloadRestricted: Boolean(f.downloadRestricted),
+      }));
   }, [files]);
+
+  // Keep in-memory snapshot downloadCount in sync when a file download completes
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const handleDownloaded = (e: Event) => {
+      const detail = (e as CustomEvent<{ url?: string; downloadCount?: number }>).detail;
+      if (!detail?.url) return;
+      const match = detail.url.match(/\/api\/nodes\/([^/?]+)\/content/);
+      const targetId = match?.[1];
+      if (!targetId) return;
+      updateDriveSnapshot((prev) =>
+        prev
+          ? updateNodeStatsInSnapshot(prev, targetId, {
+              downloadCount:
+                typeof detail.downloadCount === "number" ? detail.downloadCount : undefined,
+              downloadDelta: typeof detail.downloadCount === "number" ? 0 : 1,
+            })
+          : prev
+      );
+    };
+    window.addEventListener("voyager:file-downloaded", handleDownloaded);
+    return () => window.removeEventListener("voyager:file-downloaded", handleDownloaded);
+  }, [updateDriveSnapshot]);
 
   if (isAuthenticated === null) {
     return (
@@ -2316,6 +2350,7 @@ export default function DrivePage() {
                         <th className="py-2.5 px-2 sm:px-3">Name</th>
                         <th className="py-2.5 px-4 hidden sm:table-cell">Category</th>
                         <th className="py-2.5 px-3 sm:px-4">Size</th>
+                        <th className="py-2.5 px-3 hidden sm:table-cell">Stats</th>
                         <th className="py-2.5 px-4 hidden md:table-cell">Modified</th>
                         <th className="py-2.5 px-3 sm:px-4 text-right">Actions</th>
                       </tr>
@@ -2406,6 +2441,11 @@ export default function DrivePage() {
         onNavigate={(item) => {
           const next = files.find((f) => f.id === item.id);
           if (next) setPreviewFile(next);
+        }}
+        onStatsUpdate={(nodeId, statsPatch) => {
+          updateDriveSnapshot((prev) =>
+            prev ? updateNodeStatsInSnapshot(prev, nodeId, statsPatch) : prev
+          );
         }}
       />
 

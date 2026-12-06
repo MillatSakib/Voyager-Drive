@@ -3,47 +3,16 @@ import { collections, requireObjectId } from "@/lib/db";
 import { getValidShareByToken, validateShareSession } from "@/lib/shares/repo";
 import { validateSession } from "@/lib/auth/session";
 import { authorize } from "@/lib/authz";
-import { resolveShareNodeDownloadAllowed } from "@/lib/nodes/repo";
+import { resolveShareNodeDownloadAllowed, incrementFileTransferStat } from "@/lib/nodes/repo";
 import { parseRange } from "@/lib/stream/range";
 import { createContentStream } from "@/lib/stream/engine";
 import { enforceRestrictedInlineMediaGuard } from "@/lib/stream/protect";
+import { resolveContentServingPolicy } from "@/lib/stream/contentPolicy";
 import { logAudit } from "@/lib/audit";
 import { errorResponse, UnauthorizedError, NotFoundError, ForbiddenError } from "@/lib/http";
-import { getMimeTypeFromFilename } from "@/lib/utils";
 
 export const maxDuration = 60;
 export const dynamic = "force-dynamic";
-
-const INLINE_ALLOWED_MIMES = new Set([
-  "image/png",
-  "image/jpeg",
-  "image/gif",
-  "image/webp",
-  "image/avif",
-  "image/svg+xml",
-  "image/bmp",
-  "image/x-icon",
-  "image/vnd.microsoft.icon",
-  "image/ico",
-  "image/tiff",
-  "image/apng",
-  "image/heic",
-  "image/heif",
-  "video/mp4",
-  "video/webm",
-  "audio/mpeg",
-  "audio/mp4",
-  "audio/aac",
-  "audio/ogg",
-  "audio/opus",
-  "audio/wav",
-  "audio/flac",
-  "application/pdf",
-  "text/plain",
-  "text/markdown",
-  "text/csv",
-  "application/json",
-]);
 
 export async function GET(
   req: NextRequest,
@@ -91,32 +60,18 @@ export async function GET(
       node
     );
 
-    let effectiveMime = node.mime;
-    if (!effectiveMime || effectiveMime === "application/octet-stream") {
-      effectiveMime = getMimeTypeFromFilename(node.name, node.mime);
-    }
-    let effectiveDisposition: "inline" | "attachment" = "inline";
-    const isAllowedInline = INLINE_ALLOWED_MIMES.has(effectiveMime) || effectiveMime.startsWith("image/");
-
-    if (disposition === "attachment" || !isAllowedInline) {
-      effectiveDisposition = "attachment";
-      if (!isAllowedInline) effectiveMime = "application/octet-stream";
-    }
-
-    if (
-      node.name.toLowerCase().endsWith(".html") ||
-      node.name.toLowerCase().endsWith(".htm") ||
-      node.name.toLowerCase().endsWith(".xhtml") ||
-      effectiveMime === "text/html" ||
-      effectiveMime === "application/xhtml+xml"
-    ) {
-      effectiveDisposition = "attachment";
-      effectiveMime = "application/octet-stream";
-    }
+    const { effectiveMime, effectiveDisposition, csp } = resolveContentServingPolicy({
+      filename: node.name,
+      storedMime: node.mime,
+      dispositionParam: disposition,
+      isSourcePreviewRequest: req.headers.get("x-voyager-preview") === "text",
+      secFetchMode: req.headers.get("sec-fetch-mode"),
+      secFetchDest: req.headers.get("sec-fetch-dest"),
+    });
 
     const isDownloadRestricted = !effectiveAllowDownload;
 
-    if (effectiveDisposition === "attachment" && isDownloadRestricted) {
+    if ((disposition === "attachment" || effectiveDisposition === "attachment") && isDownloadRestricted) {
       throw new ForbiddenError("Download is restricted for this item");
     }
 
@@ -158,35 +113,39 @@ export async function GET(
     headers.set("X-File-Size", node.size.toString());
     headers.set("Referrer-Policy", "no-referrer");
     headers.set("X-Robots-Tag", "noindex, nofollow");
+    headers.set("Content-Security-Policy", csp);
 
-    if (effectiveMime === "image/svg+xml") {
-      headers.set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline' data:; img-src data:; sandbox");
-    } else if (effectiveMime === "application/pdf") {
-      headers.set(
-        "Content-Security-Policy",
-        "default-src 'self' blob: data:; object-src 'self' blob: data:; frame-src 'self' blob: data:; frame-ancestors 'self';"
-      );
-    } else {
-      headers.set("Content-Security-Policy", "sandbox; default-src 'none'");
-    }
+    const parsedRange = parseRange(rangeHeader, node.size);
+    const shouldCountDownload =
+      disposition === "attachment" && (!parsedRange || parsedRange.start === 0);
+
+    const recordDownloadCount = async () => {
+      if (!shouldCountDownload) return;
+      const sharesCol = await collections.shares();
+      const [nodeStats] = await Promise.all([
+        incrementFileTransferStat(node._id, "download"),
+        sharesCol.updateOne(
+          { _id: share._id },
+          { $inc: { downloadCount: 1 }, $set: { lastAccessAt: new Date() } }
+        ),
+      ]);
+      if (nodeStats) {
+        headers.set("X-Download-Count", String(nodeStats.downloadCount));
+      }
+      await logAudit({
+        actor: { type: "share", id: share._id.toString(), email: session?.email || share.email },
+        action: "share_download",
+        nodeId: node._id,
+        shareId: share._id,
+        outcome: "ok",
+      });
+    };
 
     if (node.size === 0) {
       headers.set("Content-Length", "0");
+      await recordDownloadCount();
       return new NextResponse(new Uint8Array(0), { status: 200, headers });
     }
-
-    const parsedRange = parseRange(rangeHeader, node.size);
-
-    const shouldCountTransfer = !parsedRange || parsedRange.start === 0;
-    const recordTransferCount = async () => {
-      if (!shouldCountTransfer) return;
-      const sharesCol = await collections.shares();
-      if (effectiveDisposition === "attachment") {
-        await sharesCol.updateOne({ _id: share._id }, { $inc: { downloadCount: 1 } });
-      } else {
-        await sharesCol.updateOne({ _id: share._id }, { $inc: { viewCount: 1 } });
-      }
-    };
 
     if (parsedRange) {
       const start = parsedRange.start;
@@ -203,7 +162,7 @@ export async function GET(
         signal: req.signal,
       });
 
-      await recordTransferCount();
+      await recordDownloadCount();
 
       return new NextResponse(stream, { status: 206, headers });
     }
@@ -216,15 +175,7 @@ export async function GET(
       signal: req.signal,
     });
 
-    await recordTransferCount();
-
-    await logAudit({
-      actor: { type: "share", id: share._id.toString(), email: session?.email || share.email },
-      action: effectiveDisposition === "attachment" ? "share_download" : "share_view",
-      nodeId: node._id,
-      shareId: share._id,
-      outcome: "ok",
-    });
+    await recordDownloadCount();
 
     return new NextResponse(stream, { status: 200, headers });
   } catch (err) {

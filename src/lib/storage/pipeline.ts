@@ -21,7 +21,12 @@ import {
 import { replicateNode } from "./heal";
 import { chunkCache } from "../stream/cache";
 import { sanitizeNodeName, generateUniqueSuffix } from "../nodes/names";
-import { getFileCategory, getMimeTypeFromFilename } from "../utils";
+import {
+  getFileCategory,
+  getMimeTypeFromFilename,
+  isKnownBinaryFilename,
+  looksLikeUtf8TextBytes,
+} from "../utils";
 import {
   AppError,
   BadRequestError,
@@ -266,6 +271,8 @@ export async function initUpload(params: InitUploadParams): Promise<InitUploadRe
         chunkSize,
       },
       chunkCount: totalChunks,
+      viewCount: 0,
+      downloadCount: 0,
       protection: params.protection || (env.DEFAULT_REPLICATION === 2 ? "replicated" : "standard"),
       health: "ok",
       createdAt: new Date(),
@@ -389,6 +396,16 @@ export async function writeChunk(
                 $set: {
                   mime: inferred,
                   category: getFileCategory(node.name, inferred),
+                },
+              }
+            );
+          } else if (!isKnownBinaryFilename(node.name) && looksLikeUtf8TextBytes(chunkBuffer)) {
+            await nodesCol.updateOne(
+              { _id: node._id },
+              {
+                $set: {
+                  mime: "text/plain",
+                  category: "code",
                 },
               }
             );

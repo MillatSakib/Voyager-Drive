@@ -4,7 +4,11 @@ import { validateSession } from "@/lib/auth/session";
 import { isNodeDownloadRestrictedEffective } from "@/lib/nodes/repo";
 import { collections } from "@/lib/db";
 import { okResponse, errorResponse } from "@/lib/http";
-import { formatBytes } from "@/lib/utils";
+import {
+  formatBytes,
+  resolveEffectiveMime,
+  resolveEffectiveCategory,
+} from "@/lib/utils";
 
 export async function POST(
   req: NextRequest,
@@ -44,6 +48,13 @@ export async function POST(
         ? Boolean(share.allowDownload) && !nodeRestricted
         : Boolean(share.allowDownload) && !nodeRestricted;
 
+    const effectiveMime =
+      node.type === "folder" ? node.mime : resolveEffectiveMime(node.name, node.mime);
+    const effectiveCategory =
+      node.type === "folder"
+        ? "folder"
+        : resolveEffectiveCategory(node.name, effectiveMime, node.category);
+
     return okResponse({
       share: {
         id: share._id.toString(),
@@ -61,9 +72,11 @@ export async function POST(
         type: node.type,
         size: node.size,
         sizeFormatted: node.type === "folder" ? "" : formatBytes(node.size),
-        mime: node.mime,
-        category: node.category,
+        mime: effectiveMime,
+        category: effectiveCategory,
         downloadRestricted: nodeRestricted,
+        viewCount: node.type === "file" ? (node.viewCount ?? 0) : undefined,
+        downloadCount: node.type === "file" ? (node.downloadCount ?? 0) : undefined,
       },
     });
   } catch (err) {

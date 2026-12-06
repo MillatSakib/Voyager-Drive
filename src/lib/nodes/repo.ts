@@ -902,6 +902,8 @@ export async function copyNode(
           protection:
             fileNode.protection === "replicated" && allChunksReplicated ? "replicated" : "standard",
           health: fileNode.health,
+          viewCount: 0,
+          downloadCount: 0,
           createdAt: new Date(),
           updatedAt: new Date(),
           lastAccessedAt: new Date(),
@@ -1396,4 +1398,31 @@ export async function listUserBucketsFormatted(
     lastProbeMs: b.lastProbeMs,
     createdAt: b.createdAt,
   }));
+}
+
+/**
+ * Atomically increments viewCount or downloadCount on a ready file node only (never folders).
+ */
+export async function incrementFileTransferStat(
+  nodeId: ObjectId,
+  kind: "view" | "download"
+): Promise<{ viewCount: number; downloadCount: number } | null> {
+  const nodesCol = await collections.nodes();
+  const incDoc = kind === "download" ? { downloadCount: 1 } : { viewCount: 1 };
+  const updated = await nodesCol.findOneAndUpdate(
+    { _id: nodeId, type: "file", status: "ready" },
+    {
+      $inc: incDoc,
+      $set: { lastAccessedAt: new Date() },
+    },
+    {
+      returnDocument: "after",
+      projection: { viewCount: 1, downloadCount: 1 },
+    }
+  );
+  if (!updated) return null;
+  return {
+    viewCount: updated.viewCount ?? 0,
+    downloadCount: updated.downloadCount ?? 0,
+  };
 }

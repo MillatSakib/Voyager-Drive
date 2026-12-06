@@ -26,6 +26,8 @@ export interface CloudFile {
   ownDownloadRestricted?: boolean | null;
   downloadRestrictedInherited?: boolean;
   isSharedWithMe?: boolean;
+  viewCount?: number;
+  downloadCount?: number;
 }
 
 export interface StorageStats {

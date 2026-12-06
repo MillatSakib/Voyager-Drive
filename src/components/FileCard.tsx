@@ -22,7 +22,7 @@ import {
   Loader2,
 } from "lucide-react";
 import { CloudFile } from "@/lib/types";
-import { formatDate, downloadFile } from "@/lib/utils";
+import { formatDate, downloadFile, resolveEffectiveCategory } from "@/lib/utils";
 import { isPdfFile } from "@/lib/pdfjs";
 import { PdfThumbnail } from "./media/PdfThumbnail";
 import { getCardPreviewConfig, useProtectedStreamUrl } from "@/lib/useProtectedStreamUrl";
@@ -132,7 +132,10 @@ export const FileCard: React.FC<FileCardProps> = ({
     }
   };
 
-  const cat = getCategoryDetails(file.category);
+  const effectiveCategory = file.isFolder
+    ? "folder"
+    : resolveEffectiveCategory(file.name, file.contentType, file.category);
+  const cat = getCategoryDetails(effectiveCategory);
   const Icon = cat.icon;
 
   const handleDownload = (e: React.MouseEvent) => {
@@ -329,7 +332,7 @@ export const FileCard: React.FC<FileCardProps> = ({
           >
             <Icon className="w-3 h-3" />
             <span className="capitalize font-semibold tracking-wide">
-              {file.category}
+              {effectiveCategory}
             </span>
           </div>
         </div>
@@ -437,6 +440,22 @@ export const FileCard: React.FC<FileCardProps> = ({
           <span className="font-mono whitespace-nowrap shrink-0">{file.sizeFormatted}</span>
           <span className="truncate text-right" title={formatDate(file.lastModified)}>
             {formatDate(file.lastModified)}
+          </span>
+        </div>
+        <div className="flex items-center gap-3 text-[11px] text-slate-500 dark:text-zinc-400 mt-1 tabular-nums">
+          <span
+            className="inline-flex items-center gap-1"
+            title={`${file.viewCount ?? 0} ${file.viewCount === 1 ? "view" : "views"}`}
+          >
+            <Eye className="w-3 h-3 shrink-0" />
+            <span>{(file.viewCount ?? 0).toLocaleString()}</span>
+          </span>
+          <span
+            className="inline-flex items-center gap-1"
+            title={`${file.downloadCount ?? 0} ${file.downloadCount === 1 ? "download" : "downloads"}`}
+          >
+            <Download className="w-3 h-3 shrink-0" />
+            <span>{(file.downloadCount ?? 0).toLocaleString()}</span>
           </span>
         </div>
         {file.isSharedWithMe && (

@@ -1,5 +1,5 @@
 import { CloudFile, StorageStats } from "./types";
-import { formatBytes } from "./utils";
+import { formatBytes, resolveEffectiveMime, resolveEffectiveCategory } from "./utils";
 
 export interface CachedDriveNode {
   id: string;
@@ -31,6 +31,8 @@ export interface CachedDriveNode {
   allowDownload?: boolean;
   shareId?: string;
   isSharedWithMe?: boolean;
+  viewCount?: number;
+  downloadCount?: number;
 }
 
 export interface SharedSubfolderCacheEntry {
@@ -54,14 +56,20 @@ export interface DriveSnapshot {
 export function normalizeApiNode(raw: any): CachedDriveNode {
   const isFolder = raw.type === "folder" || raw.category === "folder";
   const size = typeof raw.size === "number" ? raw.size : 0;
+  const effectiveMime = isFolder
+    ? "application/x-directory"
+    : resolveEffectiveMime(raw.name || "", raw.mime);
+  const effectiveCategory = isFolder
+    ? "folder"
+    : resolveEffectiveCategory(raw.name || "", effectiveMime, raw.category);
   return {
     id: raw.id,
     name: raw.name,
     type: isFolder ? "folder" : "file",
     size,
     sizeFormatted: isFolder ? "" : raw.sizeFormatted ?? formatBytes(size),
-    mime: raw.mime || (isFolder ? "application/x-directory" : "application/octet-stream"),
-    category: raw.category || (isFolder ? "folder" : "other"),
+    mime: effectiveMime,
+    category: effectiveCategory,
     parentId: raw.parentId ? String(raw.parentId) : null,
     ancestors: Array.isArray(raw.ancestors) ? raw.ancestors.map(String) : [],
     status: raw.status || "ready",
@@ -85,6 +93,8 @@ export function normalizeApiNode(raw: any): CachedDriveNode {
     allowDownload: raw.allowDownload,
     shareId: raw.shareId,
     isSharedWithMe: Boolean(raw.isSharedWithMe),
+    viewCount: !isFolder && typeof raw.viewCount === "number" ? raw.viewCount : 0,
+    downloadCount: !isFolder && typeof raw.downloadCount === "number" ? raw.downloadCount : 0,
   };
 }
 
@@ -126,6 +136,8 @@ export function toCloudFile(n: CachedDriveNode): CloudFile {
       typeof n.ownDownloadRestricted === "boolean" ? n.ownDownloadRestricted : null,
     downloadRestrictedInherited: Boolean(n.downloadRestrictedInherited),
     isSharedWithMe: Boolean(n.isSharedWithMe),
+    viewCount: n.type === "file" ? (n.viewCount ?? 0) : undefined,
+    downloadCount: n.type === "file" ? (n.downloadCount ?? 0) : undefined,
   };
 }
 
@@ -418,6 +430,42 @@ export function upsertNodesInSnapshot(
     nodes: recomputeEffectiveRestrictions(Array.from(existingMap.values())),
     sharedSubfolders: nextSubfolders,
     stats: adjustStatsByBytes(snapshot.stats, addedBytes),
+  };
+}
+
+export function updateNodeStatsInSnapshot(
+  snapshot: DriveSnapshot,
+  nodeId: string,
+  patch: {
+    viewCount?: number;
+    downloadCount?: number;
+    viewDelta?: number;
+    downloadDelta?: number;
+  }
+): DriveSnapshot {
+  const apply = (list: CachedDriveNode[]) =>
+    list.map((n) => {
+      if (n.id !== nodeId || n.type !== "file") return n;
+      const nextViews =
+        typeof patch.viewCount === "number"
+          ? Math.max(0, patch.viewCount)
+          : Math.max(0, (n.viewCount ?? 0) + (patch.viewDelta ?? 0));
+      const nextDownloads =
+        typeof patch.downloadCount === "number"
+          ? Math.max(0, patch.downloadCount)
+          : Math.max(0, (n.downloadCount ?? 0) + (patch.downloadDelta ?? 0));
+      return {
+        ...n,
+        viewCount: nextViews,
+        downloadCount: nextDownloads,
+      };
+    });
+
+  return {
+    ...snapshot,
+    nodes: apply(snapshot.nodes),
+    sharedNodes: apply(snapshot.sharedNodes),
+    sharedSubfolders: mapSharedSubfolders(snapshot.sharedSubfolders, (list) => apply(list)),
   };
 }
 

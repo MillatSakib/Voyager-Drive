@@ -4,7 +4,11 @@ import { getValidShareByToken, validateShareSession } from "@/lib/shares/repo";
 import { validateSession } from "@/lib/auth/session";
 import { resolveShareChildrenDownloadMap } from "@/lib/nodes/repo";
 import { okResponse, errorResponse, UnauthorizedError, BadRequestError } from "@/lib/http";
-import { formatBytes } from "@/lib/utils";
+import {
+  formatBytes,
+  resolveEffectiveMime,
+  resolveEffectiveCategory,
+} from "@/lib/utils";
 
 export async function GET(
   req: NextRequest,
@@ -71,19 +75,27 @@ export async function GET(
 
     const formatted = children.map((c) => {
       const dlState = downloadMap.get(c._id.toString());
+      const effectiveMime =
+        c.type === "folder" ? c.mime : resolveEffectiveMime(c.name, c.mime);
+      const effectiveCategory =
+        c.type === "folder"
+          ? "folder"
+          : resolveEffectiveCategory(c.name, effectiveMime, c.category);
       return {
         id: c._id.toString(),
         name: c.name,
         type: c.type,
         size: c.size,
         sizeFormatted: c.type === "folder" ? "" : formatBytes(c.size),
-        mime: c.mime,
-        category: c.category,
+        mime: effectiveMime,
+        category: effectiveCategory,
         downloadRestricted: dlState ? dlState.effectiveRestricted : Boolean(c.downloadRestricted),
         canDownload: dlState ? dlState.allowed : Boolean(share.allowDownload && !c.downloadRestricted),
         ownDownloadRestricted: typeof c.downloadRestricted === "boolean" ? c.downloadRestricted : null,
         parentId: c.parentId ? c.parentId.toString() : null,
         updatedAt: c.updatedAt,
+        viewCount: c.type === "file" ? (c.viewCount ?? 0) : undefined,
+        downloadCount: c.type === "file" ? (c.downloadCount ?? 0) : undefined,
       };
     });
 
