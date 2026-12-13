@@ -74,6 +74,7 @@ async function formatSharedNodes(
           typeof n.downloadRestricted === "boolean" ? n.downloadRestricted : null,
         shareId,
         isSharedWithMe: true,
+        thumbnail: n.type === "file" ? n.thumbnail : undefined,
         viewCount: n.type === "file" ? (n.viewCount ?? 0) : undefined,
         downloadCount: n.type === "file" ? (n.downloadCount ?? 0) : undefined,
       };
@@ -117,6 +118,7 @@ function formatOwnedNode(
     updatedAtFormatted: formatDate(n.updatedAt),
     createdAt: n.createdAt,
     lastAccessedAt: n.lastAccessedAt,
+    thumbnail: n.type === "file" ? n.thumbnail : undefined,
     viewCount: n.type === "file" ? (n.viewCount ?? 0) : undefined,
     downloadCount: n.type === "file" ? (n.downloadCount ?? 0) : undefined,
   };

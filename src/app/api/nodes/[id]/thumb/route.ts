@@ -61,6 +61,25 @@ export async function GET(
       }
     }
 
+    // Fast zero-R2-op path: serve pre-generated DB base64 thumbnail when stored
+    if (typeof node.thumbnail === "string") {
+      const m = /^data:(image\/(?:webp|jpeg|png));base64,([A-Za-z0-9+/=]+)$/.exec(node.thumbnail);
+      if (m) {
+        const inlineBuf = Buffer.from(m[2], "base64");
+        return new NextResponse(new Uint8Array(inlineBuf), {
+          status: 200,
+          headers: {
+            "Content-Type": m[1],
+            "Cache-Control": isRestricted
+              ? "private, no-store, no-cache, must-revalidate, max-age=0"
+              : "private, max-age=86400",
+            "Cross-Origin-Resource-Policy": "same-origin",
+            "X-Content-Type-Options": "nosniff",
+          },
+        });
+      }
+    }
+
     const isImage =
       node.category === "image" ||
       node.mime?.startsWith("image/") ||

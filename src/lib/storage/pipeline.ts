@@ -21,6 +21,8 @@ import {
 import { replicateNode } from "./heal";
 import { chunkCache } from "../stream/cache";
 import { sanitizeNodeName, generateUniqueSuffix } from "../nodes/names";
+import { getThumbnailMediaKind } from "../thumbnailShared";
+import { sanitizeAndOptimizeThumbnailDataUrl } from "./thumbnail";
 import {
   getFileCategory,
   getMimeTypeFromFilename,
@@ -61,6 +63,18 @@ export interface InitUploadResult {
   nodeId: string;
   chunkSize: number;
   totalChunks: number;
+}
+
+export interface UploadResumeState {
+  uploadId: string;
+  nodeId: string;
+  name: string;
+  size: number;
+  chunkSize: number;
+  totalChunks: number;
+  receivedIndexes: number[];
+  verifiedBytes: number;
+  expiresAt: Date;
 }
 
 async function probeAndRecoverOfflineBuckets(
@@ -639,7 +653,11 @@ export async function writeChunk(
   };
 }
 
-export async function completeUpload(uploadIdStr: string, userId: ObjectId): Promise<NodeDoc> {
+export async function completeUpload(
+  uploadIdStr: string,
+  userId: ObjectId,
+  options?: { thumbnail?: unknown }
+): Promise<NodeDoc> {
   if (!ObjectId.isValid(uploadIdStr)) {
     throw new NotFoundError("Upload session not found or expired");
   }
@@ -740,6 +758,14 @@ export async function completeUpload(uploadIdStr: string, userId: ObjectId): Pro
       ? "standard"
       : node.protection;
 
+  let sanitizedThumb: string | null = null;
+  if (
+    options?.thumbnail !== undefined &&
+    getThumbnailMediaKind(finalName, node.mime, node.category) !== null
+  ) {
+    sanitizedThumb = await sanitizeAndOptimizeThumbnailDataUrl(options.thumbnail);
+  }
+
   // Atomically transition uploading -> ready/trashed with E11000 name collision retry
   let finalized: NodeDoc | null = null;
   for (let attempt = 0; attempt < 3; attempt++) {
@@ -755,6 +781,7 @@ export async function completeUpload(uploadIdStr: string, userId: ObjectId): Pro
             nameLower: finalName.toLowerCase(),
             protection: targetProtection,
             ...trashMeta,
+            ...(sanitizedThumb ? { thumbnail: sanitizedThumb } : {}),
             digest,
             updatedAt: new Date(),
           },
@@ -918,14 +945,136 @@ async function purgeUploadingNodeAndChunks(
   return { cleaned: false, failedChunks, freedBytes };
 }
 
-export async function abortUpload(uploadIdStr: string, userId: ObjectId): Promise<boolean> {
-  if (!ObjectId.isValid(uploadIdStr)) return false;
+/**
+ * Inspects an active upload session and returns only chunk indexes whose ChunkDoc and usable
+ * storage copy are genuinely present and sized as expected. Purges expired sessions immediately.
+ */
+export async function getUploadResumeState(
+  uploadIdStr: string,
+  userId: ObjectId
+): Promise<UploadResumeState> {
+  if (!ObjectId.isValid(uploadIdStr)) {
+    throw new NotFoundError("Upload session not found or expired");
+  }
+
   const uploadsCol = await collections.uploads();
   const upload = await uploadsCol.findOne({ _id: new ObjectId(uploadIdStr), userId });
-  if (!upload) return false;
+  if (!upload) {
+    throw new NotFoundError("Upload session not found or expired");
+  }
 
-  await purgeUploadingNodeAndChunks(upload.nodeId, upload._id);
-  return true;
+  const now = new Date();
+  if (upload.expiresAt && new Date(upload.expiresAt) <= now) {
+    await purgeUploadingNodeAndChunks(upload.nodeId, upload._id).catch(() => {});
+    throw new NotFoundError("Upload session not found or expired");
+  }
+
+  const nodesCol = await collections.nodes();
+  const node = await nodesCol.findOne({ _id: upload.nodeId, ownerId: userId });
+  if (!node || node.status !== "uploading" || !node.crypto) {
+    if (!node || node.status === "deleting") {
+      await purgeUploadingNodeAndChunks(upload.nodeId, upload._id).catch(() => {});
+    }
+    throw new NotFoundError("Associated file node not found or no longer active");
+  }
+
+  const chunksCol = await collections.chunks();
+  const storedChunks = await chunksCol
+    .find(
+      { fileId: node._id, kind: "data" },
+      { projection: { index: 1, plainSize: 1, "copies.objectKey": 1, "copies.state": 1 } }
+    )
+    .sort({ index: 1 })
+    .toArray();
+
+  const chunkSize = node.crypto.chunkSize;
+  const verifiedSet = new Set<number>();
+  let verifiedBytes = 0;
+
+  for (const chunk of storedChunks) {
+    if (!Number.isInteger(chunk.index) || chunk.index < 0 || chunk.index >= upload.totalChunks) {
+      continue;
+    }
+    if (verifiedSet.has(chunk.index)) continue;
+
+    const expectedLen =
+      node.size === 0 && chunk.index === 0
+        ? 0
+        : chunk.index === upload.totalChunks - 1
+        ? node.size - chunk.index * chunkSize
+        : chunkSize;
+
+    const hasUsableCopy =
+      Array.isArray(chunk.copies) &&
+      chunk.copies.some((cp) => Boolean(cp.objectKey) && cp.state !== "missing" && cp.state !== "corrupt");
+
+    if (chunk.plainSize === expectedLen && hasUsableCopy) {
+      verifiedSet.add(chunk.index);
+      verifiedBytes += chunk.plainSize;
+    }
+  }
+
+  const receivedIndexes = Array.from(verifiedSet).sort((a, b) => a - b);
+  const nextExpiry = new Date(Date.now() + env.UPLOAD_IDLE_MINUTES * 60_000);
+
+  await Promise.all([
+    uploadsCol.updateOne(
+      { _id: upload._id },
+      { $set: { receivedIndexes, expiresAt: nextExpiry } }
+    ),
+    nodesCol.updateOne(
+      { _id: node._id, status: "uploading" },
+      { $set: { updatedAt: now } }
+    ),
+  ]);
+
+  return {
+    uploadId: upload._id.toString(),
+    nodeId: node._id.toString(),
+    name: node.name,
+    size: node.size,
+    chunkSize,
+    totalChunks: upload.totalChunks,
+    receivedIndexes,
+    verifiedBytes,
+    expiresAt: nextExpiry,
+  };
+}
+
+export async function abortUpload(
+  uploadIdStr: string,
+  userId: ObjectId,
+  options?: { nodeIdStr?: string }
+): Promise<boolean> {
+  const uploadsCol = await collections.uploads();
+  if (ObjectId.isValid(uploadIdStr)) {
+    const upload = await uploadsCol.findOne({ _id: new ObjectId(uploadIdStr), userId });
+    if (upload) {
+      await purgeUploadingNodeAndChunks(upload.nodeId, upload._id);
+      return true;
+    }
+  }
+
+  if (options?.nodeIdStr && ObjectId.isValid(options.nodeIdStr)) {
+    const nodesCol = await collections.nodes();
+    const uploadingNode = await nodesCol.findOne(
+      {
+        _id: new ObjectId(options.nodeIdStr),
+        ownerId: userId,
+        status: { $in: ["uploading", "deleting"] },
+      },
+      { projection: { _id: 1 } }
+    );
+    if (uploadingNode) {
+      await purgeUploadingNodeAndChunks(
+        uploadingNode._id,
+        ObjectId.isValid(uploadIdStr) ? new ObjectId(uploadIdStr) : undefined
+      );
+      return true;
+    }
+  }
+
+  return false;
 }
 
 export interface StaleUploadCleanupResult {

@@ -15,7 +15,8 @@ export async function POST(
     if (!auth) throw new UnauthorizedError("Not authenticated");
 
     const { id } = await params;
-    const aborted = await abortUpload(id, auth.user._id);
+    const nodeIdStr = req.nextUrl.searchParams.get("nodeId") || undefined;
+    const aborted = await abortUpload(id, auth.user._id, { nodeIdStr });
 
     return okResponse({
       aborted,

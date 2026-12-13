@@ -75,6 +75,7 @@ export async function POST(
         mime: effectiveMime,
         category: effectiveCategory,
         downloadRestricted: nodeRestricted,
+        thumbnail: isUnlocked && node.type === "file" ? node.thumbnail : undefined,
         viewCount: node.type === "file" ? (node.viewCount ?? 0) : undefined,
         downloadCount: node.type === "file" ? (node.downloadCount ?? 0) : undefined,
       },

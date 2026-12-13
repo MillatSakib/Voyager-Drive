@@ -100,6 +100,29 @@ describe("Phase 7: Security & Pen-Test Validation Suite", () => {
 
     const res = proxy(foreignReq);
     expect(res.status).toBe(403);
+
+    // Custom domain served via reverse proxy (matching x-forwarded-host/proto + same-origin) succeeds
+    const customDomainReq = new NextRequest("https://voyager-drive.kovence.com/api/auth/login", {
+      method: "POST",
+      headers: {
+        origin: "https://voyager-drive.kovence.com",
+        "x-forwarded-host": "voyager-drive.kovence.com",
+        "x-forwarded-proto": "https",
+        "sec-fetch-site": "same-origin",
+      },
+    });
+    expect(proxy(customDomainReq).status).toBe(200);
+
+    // Foreign attacker hitting custom domain is STILL blocked with 403
+    const evilCustomDomainReq = new NextRequest("https://voyager-drive.kovence.com/api/auth/login", {
+      method: "POST",
+      headers: {
+        origin: "https://evil-cross-origin.com",
+        "x-forwarded-host": "voyager-drive.kovence.com",
+        "x-forwarded-proto": "https",
+      },
+    });
+    expect(proxy(evilCustomDomainReq).status).toBe(403);
   });
 
   it("Brute Force Rate Limiting: Blocks after exceeding threshold", async () => {

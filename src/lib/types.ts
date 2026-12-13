@@ -26,6 +26,7 @@ export interface CloudFile {
   ownDownloadRestricted?: boolean | null;
   downloadRestrictedInherited?: boolean;
   isSharedWithMe?: boolean;
+  thumbnail?: string;
   viewCount?: number;
   downloadCount?: number;
 }
@@ -55,6 +56,7 @@ export interface UploadProgressItem {
   speed: number;
   progress: number;
   status: "pending" | "uploading" | "completed" | "error";
-  phase?: "starting" | "uploading" | "finalizing";
+  phase?: "starting" | "resuming" | "cleaning" | "uploading" | "finalizing";
   error?: string;
+  canRetry?: boolean;
 }

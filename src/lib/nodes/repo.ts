@@ -902,6 +902,7 @@ export async function copyNode(
           protection:
             fileNode.protection === "replicated" && allChunksReplicated ? "replicated" : "standard",
           health: fileNode.health,
+          ...(fileNode.thumbnail ? { thumbnail: fileNode.thumbnail } : {}),
           viewCount: 0,
           downloadCount: 0,
           createdAt: new Date(),

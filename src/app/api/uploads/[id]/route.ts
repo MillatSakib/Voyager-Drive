@@ -1,9 +1,7 @@
 import { NextRequest } from "next/server";
-import { ObjectId } from "mongodb";
-import { collections } from "@/lib/db";
 import { validateSession } from "@/lib/auth/session";
-import { abortUpload } from "@/lib/storage/pipeline";
-import { okResponse, errorResponse, UnauthorizedError, NotFoundError } from "@/lib/http";
+import { abortUpload, getUploadResumeState } from "@/lib/storage/pipeline";
+import { okResponse, errorResponse, UnauthorizedError } from "@/lib/http";
 
 export const maxDuration = 60;
 export const dynamic = "force-dynamic";
@@ -17,22 +15,8 @@ export async function GET(
     if (!auth) throw new UnauthorizedError("Not authenticated");
 
     const { id } = await params;
-    if (!ObjectId.isValid(id)) {
-      throw new NotFoundError("Upload session not found or expired");
-    }
-    const uploadsCol = await collections.uploads();
-    const upload = await uploadsCol.findOne({ _id: new ObjectId(id), userId: auth.user._id });
-    if (!upload || (upload.expiresAt && new Date(upload.expiresAt) <= new Date())) {
-      throw new NotFoundError("Upload session not found or expired");
-    }
-
-    return okResponse({
-      uploadId: upload._id.toString(),
-      nodeId: upload.nodeId.toString(),
-      totalChunks: upload.totalChunks,
-      receivedIndexes: upload.receivedIndexes || [],
-      expiresAt: upload.expiresAt,
-    });
+    const state = await getUploadResumeState(id, auth.user._id);
+    return okResponse(state);
   } catch (err) {
     return errorResponse(err);
   }
@@ -47,9 +31,10 @@ export async function DELETE(
     if (!auth) throw new UnauthorizedError("Not authenticated");
 
     const { id } = await params;
-    await abortUpload(id, auth.user._id);
+    const nodeIdStr = req.nextUrl.searchParams.get("nodeId") || undefined;
+    const aborted = await abortUpload(id, auth.user._id, { nodeIdStr });
 
-    return okResponse({ message: "Upload aborted and space reclaimed" });
+    return okResponse({ aborted, message: "Upload aborted and space reclaimed" });
   } catch (err) {
     return errorResponse(err);
   }

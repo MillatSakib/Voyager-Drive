@@ -99,6 +99,7 @@ export async function GET(
         sizeFormatted: node.type === "folder" ? "" : formatBytes(node.size),
         mime: effectiveMime,
         category: effectiveCategory,
+        thumbnail: node.type === "file" ? node.thumbnail : undefined,
         viewCount: node.type === "file" ? (node.viewCount ?? 0) : undefined,
         downloadCount: node.type === "file" ? (node.downloadCount ?? 0) : undefined,
         parentId: node.parentId ? node.parentId.toString() : null,

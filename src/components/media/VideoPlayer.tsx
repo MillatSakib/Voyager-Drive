@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { getInitialMediaPreference, saveMediaPreference } from "@/lib/mediaPreference";
 import { useProtectedStreamUrl } from "@/lib/useProtectedStreamUrl";
+import { captureThumbnailFromVideoElement } from "@/lib/thumbnailClient";
 
 interface VideoPlayerProps {
   src: string;
@@ -24,6 +25,8 @@ interface VideoPlayerProps {
   allowDownload?: boolean;
   streamTicketUrl?: string;
   fitParent?: boolean;
+  poster?: string;
+  onThumbnailCaptured?: (dataUrl: string) => void;
 }
 
 function formatTime(seconds: number): string {
@@ -43,6 +46,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   allowDownload = true,
   streamTicketUrl,
   fitParent = false,
+  poster,
+  onThumbnailCaptured,
 }) => {
   const videoRef = useRef<HTMLVideoElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -71,6 +76,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [hoverPosPercent, setHoverPosPercent] = useState(0);
   const posStorageKey = `vid_pos_${src.replace(/\?.*$/, "")}`;
   const restoredPosRef = useRef(false);
+  const capturedThumbSrcRef = useRef<string | null>(null);
+  const onThumbCapturedRef = useRef(onThumbnailCaptured);
+  useEffect(() => {
+    onThumbCapturedRef.current = onThumbnailCaptured;
+  });
 
   useEffect(() => {
     setVideoError(ticketError);
@@ -338,8 +348,18 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           key={streamSrc}
           ref={videoRef}
           src={streamSrc}
+          poster={poster}
           onTimeUpdate={handleTimeUpdate}
           onLoadedMetadata={handleLoadedMetadata}
+          onLoadedData={(e) => {
+            if (onThumbCapturedRef.current && capturedThumbSrcRef.current !== src) {
+              const dataUrl = captureThumbnailFromVideoElement(e.currentTarget);
+              if (dataUrl) {
+                capturedThumbSrcRef.current = src;
+                onThumbCapturedRef.current(dataUrl);
+              }
+            }
+          }}
           onEnded={() => setIsPlaying(false)}
           onError={() => {
             setVideoError("Unable to play video stream. The media format may be unsupported or the stream is currently unavailable.");

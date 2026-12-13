@@ -19,12 +19,12 @@ import {
   Check,
   ShieldAlert,
   Loader2,
+  Play,
 } from "lucide-react";
 import { CloudFile } from "@/lib/types";
 import { formatDate, downloadFile, resolveEffectiveCategory } from "@/lib/utils";
 import { isPdfFile } from "@/lib/pdfjs";
-import { PdfThumbnail } from "./media/PdfThumbnail";
-import { getCardPreviewConfig, useProtectedStreamUrl } from "@/lib/useProtectedStreamUrl";
+import { isSafeRasterThumbnailDataUrl } from "@/lib/thumbnailShared";
 
 interface FileTableRowProps {
   file: CloudFile;
@@ -53,22 +53,12 @@ export const FileTableRow: React.FC<FileTableRowProps> = ({
   onContextMenu,
   readOnly = false,
 }) => {
-  const [imgError, setImgError] = useState(false);
-  const [pdfThumbError, setPdfThumbError] = useState(false);
-  const {
-    previewSrc,
-    isImage,
-    isRestricted,
-    directThumbSrc,
-    requiresStreamTicketForCardImg,
-  } = getCardPreviewConfig(file);
+  const [failedThumbSrc, setFailedThumbSrc] = useState<string | null>(null);
+  const isRestricted = Boolean(file.downloadRestricted || file.allowDownload === false);
   const isPdf = isPdfFile(file.name, file.contentType);
-  const { resolvedSrc: resolvedFallbackImgSrc } = useProtectedStreamUrl({
-    src: previewSrc || "",
-    allowDownload: !isRestricted,
-    enabled: Boolean(requiresStreamTicketForCardImg && !imgError),
-  });
-  const rowImgSrc = directThumbSrc || resolvedFallbackImgSrc;
+  const dbThumbnail =
+    !file.isFolder && isSafeRasterThumbnailDataUrl(file.thumbnail) ? file.thumbnail : null;
+  const canShowDbThumbnail = Boolean(dbThumbnail && failedThumbSrc !== dbThumbnail);
 
   const effectiveCategory = file.isFolder
     ? "folder"
@@ -169,29 +159,28 @@ export const FileTableRow: React.FC<FileTableRowProps> = ({
               )}
             </button>
           )}
-          {isImage && rowImgSrc && !imgError ? (
-            <div className="w-8 h-8 rounded-lg overflow-hidden shrink-0 border border-black/10 dark:border-white/10 bg-slate-100 dark:bg-black/60 flex items-center justify-center shadow-sm">
+          {canShowDbThumbnail ? (
+            <div
+              className={`relative w-8 h-8 rounded-lg overflow-hidden shrink-0 border border-black/10 dark:border-white/10 flex items-center justify-center shadow-sm ${
+                isPdf ? "bg-white" : "bg-slate-100 dark:bg-black/60"
+              }`}
+            >
               {/* eslint-disable-next-line @next/next/no-img-element */}
               <img
-                src={rowImgSrc}
+                src={dbThumbnail!}
                 alt={file.name}
                 draggable={!isRestricted}
                 onContextMenu={isRestricted ? (e) => e.preventDefault() : undefined}
                 loading="lazy"
                 decoding="async"
-                className="w-full h-full object-cover"
-                onError={() => setImgError(true)}
+                className={`w-full h-full object-cover ${isPdf ? "object-top bg-white" : ""}`}
+                onError={() => setFailedThumbSrc(dbThumbnail)}
               />
-            </div>
-          ) : isPdf && previewSrc && !pdfThumbError ? (
-            <div className="w-8 h-8 rounded-lg overflow-hidden shrink-0 border border-black/10 dark:border-white/10 bg-white flex items-center justify-center shadow-sm">
-              <PdfThumbnail
-                src={previewSrc}
-                alt={file.name}
-                compact
-                allowDownload={!isRestricted}
-                onError={() => setPdfThumbError(true)}
-              />
+              {effectiveCategory === "video" && (
+                <span className="absolute inset-0 bg-black/25 flex items-center justify-center pointer-events-none">
+                  <Play className="w-3 h-3 text-white fill-white" />
+                </span>
+              )}
             </div>
           ) : (
             <div className="p-2 rounded-xl bg-slate-100 dark:bg-black border border-black/[0.06] dark:border-white/[0.12] transition-colors shrink-0">

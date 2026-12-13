@@ -39,7 +39,7 @@ let isProcessingOutbox = false;
 export async function enqueueEmail(
   to: string,
   template: EmailTemplateName,
-  payload: Record<string, any>
+  payload: Record<string, unknown>
 ): Promise<ObjectId> {
   const outboxCol = await collections.emailOutbox();
   const doc: EmailOutboxDoc = {
@@ -119,19 +119,27 @@ export async function processOutbox(): Promise<{ processed: number; sent: number
 
         switch (item.template) {
           case "user_invite":
-            emailContent = inviteUserTemplate(item.payload as any);
+            emailContent = inviteUserTemplate(
+              item.payload as Parameters<typeof inviteUserTemplate>[0]
+            );
             break;
           case "otp":
-            emailContent = otpTemplate(item.payload as any);
+            emailContent = otpTemplate(item.payload as Parameters<typeof otpTemplate>[0]);
             break;
           case "password_reset":
-            emailContent = passwordResetTemplate(item.payload as any);
+            emailContent = passwordResetTemplate(
+              item.payload as Parameters<typeof passwordResetTemplate>[0]
+            );
             break;
           case "share_invite":
-            emailContent = shareInviteTemplate(item.payload as any);
+            emailContent = shareInviteTemplate(
+              item.payload as Parameters<typeof shareInviteTemplate>[0]
+            );
             break;
           case "security_alert":
-            emailContent = securityAlertTemplate(item.payload as any);
+            emailContent = securityAlertTemplate(
+              item.payload as Parameters<typeof securityAlertTemplate>[0]
+            );
             break;
           default:
             throw new Error(`Unknown email template: ${item.template}`);
@@ -159,8 +167,10 @@ export async function processOutbox(): Promise<{ processed: number; sent: number
           { $set: { status: "sent", attempts: item.attempts + 1 }, $unset: { sendingAt: "" } }
         );
         sent++;
-      } catch (err: any) {
+      } catch (err: unknown) {
         const attempts = item.attempts + 1;
+        const errMessage = err instanceof Error ? err.message : String(err);
+        console.error(`[outbox] Delivery failed (attempt ${attempts}/5, template=${item.template}):`, errMessage);
         // Exponential backoff from current completion time
         const nextDelayMs = Math.pow(2, attempts) * 30 * 1000;
         const nextAttemptAt = new Date(Date.now() + nextDelayMs);
@@ -172,7 +182,7 @@ export async function processOutbox(): Promise<{ processed: number; sent: number
               status: attempts >= 5 ? "failed" : "queued",
               attempts,
               nextAttemptAt,
-              lastError: err instanceof Error ? err.message : String(err),
+              lastError: errMessage,
             },
             $unset: { sendingAt: "" },
           }

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, useCallback } from "react";
 import {
   X,
   Download,
@@ -42,6 +42,7 @@ export interface PreviewItem {
   isStarred?: boolean;
   allowDownload?: boolean;
   downloadRestricted?: boolean;
+  thumbnail?: string;
   viewCount?: number;
   downloadCount?: number;
 }
@@ -56,6 +57,7 @@ interface FilePreviewModalProps {
     nodeId: string,
     stats: { viewCount?: number; downloadCount?: number }
   ) => void;
+  onThumbnailSaved?: (nodeId: string, thumbnail: string) => void;
 }
 
 export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
@@ -65,6 +67,7 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
   onShare,
   onNavigate,
   onStatsUpdate,
+  onThumbnailSaved,
 }) => {
   const [unsupportedSniffedId, setUnsupportedSniffedId] = useState<string | null>(null);
   const [liveStats, setLiveStats] = useState<{
@@ -86,17 +89,38 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
   const isFolderItem = file?.category === "folder";
 
   const onStatsUpdateRef = useRef(onStatsUpdate);
+  const onThumbnailSavedRef = useRef(onThumbnailSaved);
+  const savedThumbIdsRef = useRef<Set<string>>(new Set());
   const initialStatsRef = useRef({
     views: file?.viewCount ?? 0,
     downloads: file?.downloadCount ?? 0,
   });
   useEffect(() => {
     onStatsUpdateRef.current = onStatsUpdate;
+    onThumbnailSavedRef.current = onThumbnailSaved;
     initialStatsRef.current = {
       views: file?.viewCount ?? 0,
       downloads: file?.downloadCount ?? 0,
     };
   });
+
+  const handleCapturedThumbnail = useCallback((targetId: string, dataUrl: string) => {
+    if (!targetId || !dataUrl || savedThumbIdsRef.current.has(targetId)) return;
+    savedThumbIdsRef.current.add(targetId);
+    fetch(`/api/nodes/${targetId}/thumbnail`, {
+      method: "PATCH",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ thumbnail: dataUrl }),
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data?.ok && typeof data.thumbnail === "string") {
+          onThumbnailSavedRef.current?.(targetId, data.thumbnail);
+        }
+      })
+      .catch(() => {});
+  }, []);
 
   // Record 1 view strictly when a file is opened in preview (debounced past StrictMode mount cycle)
   useEffect(() => {
@@ -214,6 +238,10 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
   const displayDownloads =
     liveStats?.forId === file.id ? liveStats.downloadCount : (file.downloadCount ?? 0);
 
+  const canSaveBackfillThumbnail = Boolean(
+    onThumbnailSaved && file && !file.thumbnail && !isFolderItem
+  );
+
   const renderContent = () => {
     // 1. Professional Image Viewer
     if (isImage) {
@@ -226,6 +254,12 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
           allowDownload={canDownload}
           streamTicketUrl={file.streamTicketUrl}
           downloadUrl={canDownload ? downloadUrl : undefined}
+          posterThumbnail={file.thumbnail}
+          onThumbnailCaptured={
+            canSaveBackfillThumbnail
+              ? (dataUrl) => handleCapturedThumbnail(file.id, dataUrl)
+              : undefined
+          }
           fitParent
         />
       );
@@ -240,6 +274,12 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
           filename={file.name}
           allowDownload={canDownload}
           streamTicketUrl={file.streamTicketUrl}
+          poster={file.thumbnail}
+          onThumbnailCaptured={
+            canSaveBackfillThumbnail
+              ? (dataUrl) => handleCapturedThumbnail(file.id, dataUrl)
+              : undefined
+          }
           fitParent
         />
       );
@@ -272,6 +312,11 @@ export const FilePreviewModal: React.FC<FilePreviewModalProps> = ({
           allowDownload={canDownload}
           streamTicketUrl={file.streamTicketUrl}
           downloadUrl={canDownload ? downloadUrl : undefined}
+          onThumbnailCaptured={
+            canSaveBackfillThumbnail
+              ? (dataUrl) => handleCapturedThumbnail(file.id, dataUrl)
+              : undefined
+          }
           fitParent
         />
       );

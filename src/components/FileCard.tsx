@@ -24,8 +24,7 @@ import {
 import { CloudFile } from "@/lib/types";
 import { formatDate, downloadFile, resolveEffectiveCategory } from "@/lib/utils";
 import { isPdfFile } from "@/lib/pdfjs";
-import { PdfThumbnail } from "./media/PdfThumbnail";
-import { getCardPreviewConfig, useProtectedStreamUrl } from "@/lib/useProtectedStreamUrl";
+import { isSafeRasterThumbnailDataUrl } from "@/lib/thumbnailShared";
 
 interface FileCardProps {
   file: CloudFile;
@@ -54,22 +53,12 @@ export const FileCard: React.FC<FileCardProps> = ({
   onContextMenu,
   readOnly = false,
 }) => {
-  const [imgError, setImgError] = useState(false);
-  const [pdfThumbError, setPdfThumbError] = useState(false);
-  const {
-    previewSrc,
-    isImage,
-    isRestricted,
-    directThumbSrc,
-    requiresStreamTicketForCardImg,
-  } = getCardPreviewConfig(file);
+  const [failedThumbSrc, setFailedThumbSrc] = useState<string | null>(null);
+  const isRestricted = Boolean(file.downloadRestricted || file.allowDownload === false);
   const isPdf = isPdfFile(file.name, file.contentType);
-  const { resolvedSrc: resolvedFallbackImgSrc } = useProtectedStreamUrl({
-    src: previewSrc || "",
-    allowDownload: !isRestricted,
-    enabled: Boolean(requiresStreamTicketForCardImg && !imgError),
-  });
-  const cardImgSrc = directThumbSrc || resolvedFallbackImgSrc;
+  const dbThumbnail =
+    !file.isFolder && isSafeRasterThumbnailDataUrl(file.thumbnail) ? file.thumbnail : null;
+  const canShowDbThumbnail = Boolean(dbThumbnail && failedThumbSrc !== dbThumbnail);
 
   const getCategoryDetails = (category: string) => {
     switch (category) {
@@ -386,36 +375,70 @@ export const FileCard: React.FC<FileCardProps> = ({
         </div>
       </div>
 
-      {/* Middle row: Thumbnail preview or clean icon */}
+      {/* Middle row: Thumbnail preview from DB base64 (zero R2 fetch on folder load) or clean icon */}
       <div className="relative w-full h-32 rounded-xl bg-slate-100 dark:bg-black/40 border border-black/[0.05] dark:border-white/[0.06] flex items-center justify-center overflow-hidden mb-2.5">
-        {isImage && cardImgSrc && !imgError ? (
+        {effectiveCategory === "image" && canShowDbThumbnail ? (
           // eslint-disable-next-line @next/next/no-img-element
           <img
-            src={cardImgSrc}
+            src={dbThumbnail!}
             alt={file.name}
             draggable={!isRestricted}
             onContextMenu={isRestricted ? (e) => e.preventDefault() : undefined}
             className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105"
             loading="lazy"
             decoding="async"
-            onError={() => setImgError(true)}
+            onError={() => setFailedThumbSrc(dbThumbnail)}
           />
-        ) : file.category === "video" ? (
-          <div className="relative w-full h-full flex flex-col items-center justify-center gap-1.5 bg-gradient-to-br from-slate-900 to-black">
-            <div className="w-10 h-10 rounded-full bg-red-600/20 border border-red-500/30 flex items-center justify-center text-red-500 shadow-inner group-hover:scale-110 group-hover:bg-red-600 group-hover:text-white transition-all">
-              <Play className="w-4 h-4 fill-current ml-0.5" />
+        ) : effectiveCategory === "video" ? (
+          canShowDbThumbnail ? (
+            <div className="relative w-full h-full bg-black overflow-hidden">
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src={dbThumbnail!}
+                alt={file.name}
+                draggable={!isRestricted}
+                onContextMenu={isRestricted ? (e) => e.preventDefault() : undefined}
+                className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105"
+                loading="lazy"
+                decoding="async"
+                onError={() => setFailedThumbSrc(dbThumbnail)}
+              />
+              <div className="absolute inset-0 bg-black/25 group-hover:bg-black/35 transition-colors flex items-center justify-center">
+                <div className="w-10 h-10 rounded-full bg-black/65 border border-white/25 flex items-center justify-center text-white shadow-lg group-hover:scale-110 group-hover:bg-red-600 transition-all">
+                  <Play className="w-4 h-4 fill-current ml-0.5" />
+                </div>
+              </div>
+              <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-black/70 text-zinc-200 text-[9px] font-mono uppercase tracking-wider pointer-events-none">
+                {file.name.split(".").pop()}
+              </span>
             </div>
-            <span className="text-[10px] text-zinc-400 uppercase tracking-widest font-mono font-medium">
-              {file.name.split(".").pop()}
+          ) : (
+            <div className="relative w-full h-full flex flex-col items-center justify-center gap-1.5 bg-gradient-to-br from-slate-900 to-black">
+              <div className="w-10 h-10 rounded-full bg-red-600/20 border border-red-500/30 flex items-center justify-center text-red-500 shadow-inner group-hover:scale-110 group-hover:bg-red-600 group-hover:text-white transition-all">
+                <Play className="w-4 h-4 fill-current ml-0.5" />
+              </div>
+              <span className="text-[10px] text-zinc-400 uppercase tracking-widest font-mono font-medium">
+                {file.name.split(".").pop()}
+              </span>
+            </div>
+          )
+        ) : isPdf && canShowDbThumbnail ? (
+          <div className="relative w-full h-full bg-white overflow-hidden">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src={dbThumbnail!}
+              alt={file.name}
+              draggable={!isRestricted}
+              onContextMenu={isRestricted ? (e) => e.preventDefault() : undefined}
+              className="w-full h-full object-cover object-top bg-white transition-transform duration-300 group-hover:scale-105"
+              loading="lazy"
+              decoding="async"
+              onError={() => setFailedThumbSrc(dbThumbnail)}
+            />
+            <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-red-600/90 text-white text-[9px] font-bold tracking-wider uppercase shadow-sm pointer-events-none">
+              PDF
             </span>
           </div>
-        ) : isPdf && previewSrc && !pdfThumbError ? (
-          <PdfThumbnail
-            src={previewSrc}
-            alt={file.name}
-            allowDownload={!isRestricted}
-            onError={() => setPdfThumbError(true)}
-          />
         ) : (
           <div className="flex flex-col items-center gap-2">
             <div className={`p-3 rounded-2xl ${cat.bgColor} ${cat.color} border ${cat.borderColor}`}>

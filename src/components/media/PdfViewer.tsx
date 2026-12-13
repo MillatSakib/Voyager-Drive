@@ -20,6 +20,7 @@ import {
 import { downloadFile } from "@/lib/utils";
 import { ensurePdfJsLoaded } from "@/lib/pdfjs";
 import { useProtectedStreamUrl } from "@/lib/useProtectedStreamUrl";
+import { captureThumbnailFromCanvas } from "@/lib/thumbnailClient";
 
 interface PdfViewerProps {
   src: string;
@@ -29,6 +30,7 @@ interface PdfViewerProps {
   allowDownload?: boolean;
   streamTicketUrl?: string;
   fitParent?: boolean;
+  onThumbnailCaptured?: (dataUrl: string) => void;
 }
 
 interface PageSize {
@@ -44,6 +46,7 @@ interface PdfPageCanvasProps {
   defaultSize: PageSize;
   scrollRoot: HTMLElement | null;
   registerPageRef: (pageNum: number, el: HTMLDivElement | null) => void;
+  onFirstPageRendered?: (canvas: HTMLCanvasElement) => void;
 }
 
 // Logical CSS multiplier so 100% displays standard PDF points cleanly (~793px for A4)
@@ -60,11 +63,20 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
   defaultSize,
   scrollRoot,
   registerPageRef,
+  onFirstPageRendered,
 }) => {
   const wrapperRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const renderPromiseRef = useRef<Promise<void> | null>(null);
   const cancelCurrentRenderRef = useRef<(() => void) | null>(null);
+  const firstPageReportedRef = useRef(false);
+  const onFirstPageRenderedRef = useRef(onFirstPageRendered);
+  useEffect(() => {
+    onFirstPageRenderedRef.current = onFirstPageRendered;
+  });
+  useEffect(() => {
+    firstPageReportedRef.current = false;
+  }, [pdfDoc]);
 
   const [isNearViewport, setIsNearViewport] = useState(pageNumber <= 2);
   const [pageSize, setPageSize] = useState<PageSize>(defaultSize);
@@ -184,6 +196,10 @@ const PdfPageCanvas: React.FC<PdfPageCanvasProps> = ({
 
         if (!cancelled) {
           setRendered(true);
+          if (pageNumber === 1 && !firstPageReportedRef.current && canvasRef.current) {
+            firstPageReportedRef.current = true;
+            onFirstPageRenderedRef.current?.(canvasRef.current);
+          }
         }
       } catch (err: any) {
         if (err?.name !== "RenderingCancelledException" && !cancelled) {
@@ -231,6 +247,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   allowDownload,
   streamTicketUrl,
   fitParent = false,
+  onThumbnailCaptured,
 }) => {
   const canDownload = allowDownload ?? Boolean(downloadUrl);
   const safeDownloadUrl = canDownload ? downloadUrl : undefined;
@@ -338,6 +355,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
           url: resolvedSrc,
           withCredentials: true,
           isEvalSupported: false,
+          rangeChunkSize: 524288,
         });
         activeLoadingTask = loadingTask;
         return loadingTask.promise;
@@ -844,6 +862,16 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
                 defaultSize={defaultPageSize}
                 scrollRoot={scrollRootEl}
                 registerPageRef={registerPageRef}
+                onFirstPageRendered={
+                  pageNum === 1 && onThumbnailCaptured
+                    ? (canvas) => {
+                        const dataUrl = captureThumbnailFromCanvas(canvas, true);
+                        if (dataUrl) {
+                          onThumbnailCaptured(dataUrl);
+                        }
+                      }
+                    : undefined
+                }
               />
             ))}
           </div>

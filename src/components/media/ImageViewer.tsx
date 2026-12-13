@@ -3,6 +3,7 @@
 import React, { useState, useRef, useEffect, useCallback } from "react";
 import { useProtectedStreamUrl } from "@/lib/useProtectedStreamUrl";
 import { downloadFile } from "@/lib/utils";
+import { captureThumbnailFromImageElement } from "@/lib/thumbnailClient";
 import {
   ZoomIn,
   ZoomOut,
@@ -29,6 +30,8 @@ interface ImageViewerProps {
   allowDownload?: boolean;
   streamTicketUrl?: string;
   fitParent?: boolean;
+  posterThumbnail?: string;
+  onThumbnailCaptured?: (dataUrl: string) => void;
 }
 
 function sanitizeSvgToBlobUrl(rawText: string): string | null {
@@ -112,6 +115,8 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
   allowDownload,
   streamTicketUrl,
   fitParent = false,
+  posterThumbnail,
+  onThumbnailCaptured,
 }) => {
   const canDownload = allowDownload ?? Boolean(downloadUrl);
   const [retryKey, setRetryKey] = useState(0);
@@ -138,6 +143,11 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
   const mountedRef = useRef(true);
   const svgFetchAbortRef = useRef<AbortController | null>(null);
   const activeSrcRef = useRef(src);
+  const capturedThumbSrcRef = useRef<string | null>(null);
+  const onThumbCapturedRef = useRef(onThumbnailCaptured);
+  useEffect(() => {
+    onThumbCapturedRef.current = onThumbnailCaptured;
+  });
 
   const isSvg = filename.toLowerCase().endsWith(".svg") || filename.includes(".svg?");
 
@@ -443,11 +453,22 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
         </div>
       </div>
 
-      {/* Loading state indicator */}
+      {/* Loading state indicator with optional instant DB thumbnail preview */}
       {(isLoading || isResolving) && !hasError && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 pointer-events-none z-10">
-          <Loader2 className="w-8 h-8 text-red-500 animate-spin" />
-          <span className="text-xs text-zinc-400 font-medium">Loading image...</span>
+        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 pointer-events-none z-10 p-4">
+          {posterThumbnail && (
+            // eslint-disable-next-line @next/next/no-img-element
+            <img
+              src={posterThumbnail}
+              alt=""
+              aria-hidden="true"
+              className="max-h-full max-w-full rounded-2xl object-contain blur-sm opacity-45 scale-[1.01]"
+            />
+          )}
+          <div className="absolute flex flex-col items-center justify-center gap-2 bg-black/45 px-4 py-2.5 rounded-2xl backdrop-blur-md border border-white/10">
+            <Loader2 className="w-7 h-7 text-red-500 animate-spin" />
+            <span className="text-xs text-zinc-200 font-medium">Loading image...</span>
+          </div>
         </div>
       )}
 
@@ -506,7 +527,16 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
               if (!canDownload) e.preventDefault();
             }}
             onContextMenu={(e) => e.preventDefault()}
-            onLoad={() => setIsLoading(false)}
+            onLoad={(e) => {
+              setIsLoading(false);
+              if (onThumbCapturedRef.current && capturedThumbSrcRef.current !== src) {
+                capturedThumbSrcRef.current = src;
+                const dataUrl = captureThumbnailFromImageElement(e.currentTarget);
+                if (dataUrl) {
+                  onThumbCapturedRef.current(dataUrl);
+                }
+              }
+            }}
             onError={handleImageError}
             className={`max-h-full max-w-full rounded-2xl object-contain shadow-2xl pointer-events-auto transition-opacity duration-200 ${
               isLoading ? "opacity-0" : "opacity-100"

@@ -496,6 +496,7 @@ export default function ShareViewerPage() {
         downloadRestricted: effectiveRestricted,
         ownDownloadRestricted: canDl ? child.ownDownloadRestricted : undefined,
         allowDownload: canDl,
+        thumbnail: !isFolder ? child.thumbnail : undefined,
         viewCount: !isFolder ? (child.viewCount ?? 0) : undefined,
         downloadCount: !isFolder ? (child.downloadCount ?? 0) : undefined,
       };
@@ -525,6 +526,7 @@ export default function ShareViewerPage() {
         streamTicketUrl: `/api/s/${token}/nodes/${file.id}/stream-ticket`,
         allowDownload: canDl,
         downloadRestricted: Boolean(file.downloadRestricted || !canDl),
+        thumbnail: raw?.thumbnail ?? file.thumbnail,
         viewCount: raw?.viewCount ?? file.viewCount ?? 0,
         downloadCount: raw?.downloadCount ?? file.downloadCount ?? 0,
       });
@@ -554,6 +556,7 @@ export default function ShareViewerPage() {
           streamTicketUrl: `/api/s/${token}/nodes/${c.id}/stream-ticket`,
           allowDownload: canDl,
           downloadRestricted: Boolean(c.downloadRestricted || !canDl),
+          thumbnail: c.thumbnail,
           viewCount: c.viewCount ?? 0,
           downloadCount: c.downloadCount ?? 0,
         };
@@ -1096,6 +1099,7 @@ export default function ShareViewerPage() {
                     allowDownload={canDownloadRoot}
                     streamTicketUrl={`/api/s/${token}/nodes/${node.id}/stream-ticket`}
                     downloadUrl={canDownloadRoot ? downloadUrl : undefined}
+                    posterThumbnail={node.thumbnail}
                   />
                 </div>
               ) : rootEffectiveCategory === "video" ? (
@@ -1105,6 +1109,7 @@ export default function ShareViewerPage() {
                     filename={node.name}
                     allowDownload={canDownloadRoot}
                     streamTicketUrl={`/api/s/${token}/nodes/${node.id}/stream-ticket`}
+                    poster={node.thumbnail}
                   />
                 </div>
               ) : rootEffectiveCategory === "audio" ? (

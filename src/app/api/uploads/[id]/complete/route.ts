@@ -18,7 +18,10 @@ export async function POST(
     if (!auth) throw new UnauthorizedError("Not authenticated");
 
     const { id } = await params;
-    const node = await completeUpload(id, auth.user._id);
+    const body = (await req.json().catch(() => null)) as { thumbnail?: unknown } | null;
+    const node = await completeUpload(id, auth.user._id, {
+      thumbnail: body && typeof body === "object" ? body.thumbnail : undefined,
+    });
 
     await logAudit({
       actor: { type: "user", id: auth.user._id.toString(), email: auth.user.email },
@@ -46,6 +49,7 @@ export async function POST(
         health: node.health,
         protection: node.protection,
         isStarred: false,
+        thumbnail: node.thumbnail,
         viewCount: node.viewCount ?? 0,
         downloadCount: node.downloadCount ?? 0,
         downloadRestricted,

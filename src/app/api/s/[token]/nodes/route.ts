@@ -94,6 +94,7 @@ export async function GET(
         ownDownloadRestricted: typeof c.downloadRestricted === "boolean" ? c.downloadRestricted : null,
         parentId: c.parentId ? c.parentId.toString() : null,
         updatedAt: c.updatedAt,
+        thumbnail: c.type === "file" ? c.thumbnail : undefined,
         viewCount: c.type === "file" ? (c.viewCount ?? 0) : undefined,
         downloadCount: c.type === "file" ? (c.downloadCount ?? 0) : undefined,
       };

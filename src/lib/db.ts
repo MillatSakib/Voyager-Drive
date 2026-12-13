@@ -64,6 +64,7 @@ export interface NodeDoc {
   };
   chunkCount: number;
   digest?: string;
+  thumbnail?: string;
   viewCount?: number;
   downloadCount?: number;
   protection: "standard" | "replicated";

@@ -1,5 +1,6 @@
 import { CloudFile, StorageStats } from "./types";
 import { formatBytes, resolveEffectiveMime, resolveEffectiveCategory } from "./utils";
+import { isSafeRasterThumbnailDataUrl } from "./thumbnailShared";
 
 export interface CachedDriveNode {
   id: string;
@@ -31,6 +32,7 @@ export interface CachedDriveNode {
   allowDownload?: boolean;
   shareId?: string;
   isSharedWithMe?: boolean;
+  thumbnail?: string;
   viewCount?: number;
   downloadCount?: number;
 }
@@ -93,6 +95,8 @@ export function normalizeApiNode(raw: any): CachedDriveNode {
     allowDownload: raw.allowDownload,
     shareId: raw.shareId,
     isSharedWithMe: Boolean(raw.isSharedWithMe),
+    thumbnail:
+      !isFolder && isSafeRasterThumbnailDataUrl(raw.thumbnail) ? raw.thumbnail : undefined,
     viewCount: !isFolder && typeof raw.viewCount === "number" ? raw.viewCount : 0,
     downloadCount: !isFolder && typeof raw.downloadCount === "number" ? raw.downloadCount : 0,
   };
@@ -136,6 +140,7 @@ export function toCloudFile(n: CachedDriveNode): CloudFile {
       typeof n.ownDownloadRestricted === "boolean" ? n.ownDownloadRestricted : null,
     downloadRestrictedInherited: Boolean(n.downloadRestrictedInherited),
     isSharedWithMe: Boolean(n.isSharedWithMe),
+    thumbnail: n.type === "file" ? n.thumbnail : undefined,
     viewCount: n.type === "file" ? (n.viewCount ?? 0) : undefined,
     downloadCount: n.type === "file" ? (n.downloadCount ?? 0) : undefined,
   };
@@ -430,6 +435,22 @@ export function upsertNodesInSnapshot(
     nodes: recomputeEffectiveRestrictions(Array.from(existingMap.values())),
     sharedSubfolders: nextSubfolders,
     stats: adjustStatsByBytes(snapshot.stats, addedBytes),
+  };
+}
+
+export function updateNodeThumbnailInSnapshot(
+  snapshot: DriveSnapshot,
+  nodeId: string,
+  thumbnail: string
+): DriveSnapshot {
+  if (!isSafeRasterThumbnailDataUrl(thumbnail)) return snapshot;
+  const apply = (list: CachedDriveNode[]) =>
+    list.map((n) => (n.id === nodeId && n.type === "file" ? { ...n, thumbnail } : n));
+  return {
+    ...snapshot,
+    nodes: apply(snapshot.nodes),
+    sharedNodes: apply(snapshot.sharedNodes),
+    sharedSubfolders: mapSharedSubfolders(snapshot.sharedSubfolders, (list) => apply(list)),
   };
 }
 
